@@ -11,12 +11,19 @@
 //! `editor` events -- checked first: an id and a piece of text, and nothing else of the message.
 //! A CLI from before spec 3.11.0 answers "method not found", which the page is told in a
 //! sentence of its own.
+//!
+//! What this helper says of itself is what it does. It greets as an editor (`editor: true`) and
+//! names no `protocol`: with one the CLI would ask it the cards of a session (`_lembas/question`,
+//! `_lembas/plan`), and it opens no session and answers none. Whatever the CLI asks of it all
+//! the same gets JSON-RPC's "method not found" at once, so that nothing waits for a timeout. A
+//! line longer than any answer is skipped, not held; and the last of what the CLI wrote to its
+//! standard error is kept, so that a CLI that stops is said with its own reason.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -44,13 +51,111 @@ const NOT_FOUND: i64 = -32601;
 const HANDSHAKE: u64 = 0;
 /// The longest id of the page's own for a request.
 const MAX_ID: usize = 64;
+/// The longest line taken from the CLI's standard output: a line beyond it is skipped to its
+/// end, never held in memory.
+const MAX_LINE: usize = 64 * 1024 * 1024;
+/// How many of the CLI's last lines on its standard error are kept, and how much of each.
+const SAID_LINES: usize = 40;
+const SAID_LINE: usize = 500;
 
 type Answer = Result<Value, ApiError>;
 type Waiting = Arc<Mutex<HashMap<u64, Sender<Answer>>>>;
 
+/// The last lines the CLI wrote to its standard error, and whether it has closed it.
+#[derive(Default)]
+struct Said {
+    lines: Mutex<VecDeque<String>>,
+    ended: AtomicBool,
+}
+
+impl Said {
+    fn keep(&self, line: &str) {
+        let line = line.trim();
+        if line.is_empty() {
+            return;
+        }
+        let mut lines = self.lines.lock().unwrap();
+        if lines.len() == SAID_LINES {
+            lines.pop_front();
+        }
+        lines.push_back(line.chars().take(SAID_LINE).collect());
+    }
+
+    fn last(&self) -> Option<String> {
+        self.lines.lock().unwrap().back().cloned()
+    }
+
+    /// The last line once the CLI has closed its standard error -- waited for a moment, since
+    /// its last words and the end of its answers arrive on two pipes, in either order.
+    fn last_words(&self) -> Option<String> {
+        for _ in 0..20 {
+            if self.ended.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.last()
+    }
+}
+
+/// One line read from the CLI.
+#[derive(Debug, PartialEq)]
+enum Line {
+    /// The pipe closed.
+    End,
+    /// A line longer than `max`: read past, and not kept.
+    TooLong,
+    Text(String),
+}
+
+/// The next line of `from`, without its newline; one longer than `max` bytes is read to its end
+/// and dropped, so that no line of any length is ever held whole.
+fn next_line(from: &mut impl BufRead, max: usize) -> std::io::Result<Line> {
+    let mut line: Vec<u8> = Vec::new();
+    let mut over = false;
+    loop {
+        let (take, ended) = {
+            let buf = match from.fill_buf() {
+                Ok(buf) => buf,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            if buf.is_empty() {
+                // The end of the pipe: what came without a newline is the last line.
+                return Ok(if over {
+                    Line::TooLong
+                } else if line.is_empty() {
+                    Line::End
+                } else {
+                    Line::Text(String::from_utf8_lossy(&line).into_owned())
+                });
+            }
+            let newline = buf.iter().position(|&b| b == b'\n');
+            let piece = &buf[..newline.unwrap_or(buf.len())];
+            if !over {
+                if line.len() + piece.len() > max {
+                    over = true;
+                    line = Vec::new();
+                } else {
+                    line.extend_from_slice(piece);
+                }
+            }
+            (newline.map_or(buf.len(), |at| at + 1), newline.is_some())
+        };
+        from.consume(take);
+        if ended {
+            return Ok(if over {
+                Line::TooLong
+            } else {
+                Line::Text(String::from_utf8_lossy(&line).into_owned())
+            });
+        }
+    }
+}
+
 struct Running {
     child: Mutex<Child>,
-    stdin: Mutex<ChildStdin>,
+    stdin: Arc<Mutex<ChildStdin>>,
     waiting: Waiting,
     next: AtomicU64,
 }
@@ -147,12 +252,64 @@ fn send(stdin: &Mutex<ChildStdin>, message: &Value) -> std::io::Result<()> {
     stdin.flush()
 }
 
+/// The answer to a request of the CLI's own (a message with a method and an id): JSON-RPC's
+/// "method not found", for every one -- this helper serves none, and says so at once rather
+/// than leave the CLI to its timeout. Nothing for a notification, which is not answered.
+fn not_served(message: &Value) -> Option<Value> {
+    let method = message.get("method")?.as_str()?;
+    let id = message.get("id").filter(|id| !id.is_null())?;
+    Some(json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": NOT_FOUND,
+            "message": format!("LLeMbas Desktop does not answer {method}"),
+        },
+    }))
+}
+
+/// Why the CLI stopped, as whoever waited for it is told: with its own last words where it
+/// left any.
+fn stopped(last: Option<String>) -> String {
+    match last {
+        Some(last) => format!("The LLeMbas CLI stopped: {last}"),
+        None => "The LLeMbas CLI stopped.".to_string(),
+    }
+}
+
+/// Keep what the CLI writes to its standard error (read to its end, so that the CLI never
+/// waits on a full pipe).
+fn listen(stderr: impl std::io::Read, said: &Said) {
+    let mut lines = BufReader::new(stderr);
+    loop {
+        match next_line(&mut lines, 64 * 1024) {
+            Ok(Line::Text(line)) => said.keep(&line),
+            Ok(Line::TooLong) => {}
+            Ok(Line::End) | Err(_) => break,
+        }
+    }
+    said.ended.store(true, Ordering::SeqCst);
+}
+
 /// Read the CLI's lines until it closes: an answer goes to whoever waits for its id, a piece of
-/// a rewrite to the page, and everything else is left unread. Once the CLI is gone, nobody
-/// waits for ever.
-fn read(stdout: ChildStdout, waiting: &Waiting, notify: &dyn Fn(Value)) {
-    for line in BufReader::new(stdout).lines() {
-        let Ok(line) = line else { break };
+/// a rewrite to the page, a request of the CLI's own is answered "method not found" on `stdin`,
+/// and everything else is left unread. Once the CLI is gone, nobody waits for ever.
+fn read(
+    stdout: ChildStdout,
+    waiting: &Waiting,
+    stdin: &Mutex<ChildStdin>,
+    said: &Said,
+    notify: &dyn Fn(Value),
+) {
+    let mut lines = BufReader::new(stdout);
+    loop {
+        let line = match next_line(&mut lines, MAX_LINE) {
+            Ok(Line::Text(line)) => line,
+            // Longer than any answer: skipped whole. Whoever waited for it stops waiting in
+            // their own time.
+            Ok(Line::TooLong) => continue,
+            Ok(Line::End) | Err(_) => break,
+        };
         let Ok(message) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -161,6 +318,8 @@ fn read(stdout: ChildStdout, waiting: &Waiting, notify: &dyn Fn(Value)) {
                 if let Some(note) = message.get("params").and_then(delta) {
                     notify(note);
                 }
+            } else if let Some(answer) = not_served(&message) {
+                let _ = send(stdin, &answer);
             }
             continue;
         }
@@ -176,8 +335,9 @@ fn read(stdout: ChildStdout, waiting: &Waiting, notify: &dyn Fn(Value)) {
         };
         let _ = tx.send(answer);
     }
+    let why = stopped(said.last_words());
     for (_, tx) in waiting.lock().unwrap().drain() {
-        let _ = tx.send(Err(ApiError::new(0, "The LLeMbas CLI stopped.")));
+        let _ = tx.send(Err(ApiError::new(0, why.clone())));
     }
 }
 
@@ -194,7 +354,7 @@ fn start(
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| failed(e.to_string()))?;
     let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
@@ -202,27 +362,42 @@ fn start(
         let _ = child.wait();
         return Err(failed("no way to talk to it".into()));
     };
-    let stdin = Mutex::new(stdin);
+    let said: Arc<Said> = Arc::default();
+    match child.stderr.take() {
+        Some(stderr) => {
+            let said = said.clone();
+            std::thread::spawn(move || listen(stderr, &said));
+        }
+        None => said.ended.store(true, Ordering::SeqCst),
+    }
+    let stdin = Arc::new(Mutex::new(stdin));
     let waiting: Waiting = Arc::default();
     let (tx, rx) = mpsc::channel();
     waiting.lock().unwrap().insert(HANDSHAKE, tx);
     let theirs = waiting.clone();
-    std::thread::spawn(move || read(stdout, &theirs, &notify));
+    let (answers, words) = (stdin.clone(), said.clone());
+    std::thread::spawn(move || read(stdout, &theirs, &answers, &words, &notify));
     let hello = json!({
         "jsonrpc": "2.0",
         "id": HANDSHAKE,
         "method": "initialize",
         "params": {
             "protocolVersion": 1,
-            "clientCapabilities": { "_meta": { "lembas": { "editor": true, "protocol": 3 } } },
-            "clientInfo": { "name": "LLeMbas Desktop", "version": env!("CARGO_PKG_VERSION") },
+            // An editor, and no `protocol`: the cards that number would ask for are not
+            // answered here (see the top of this file).
+            "clientCapabilities": { "_meta": { "lembas": { "editor": true } } },
+            // The one name this app goes by, as in its `User-Agent`.
+            "clientInfo": { "name": "llembas-desktop", "version": env!("CARGO_PKG_VERSION") },
         },
     });
     let greeted = match send(&stdin, &hello) {
         Ok(()) => match rx.recv_timeout(greeting) {
             Ok(Ok(_)) => Ok(()),
             Ok(Err(e)) => Err(e),
-            Err(_) => Err(failed("it did not answer".into())),
+            Err(_) => Err(failed(match said.last() {
+                Some(last) => format!("it did not answer ({last})"),
+                None => "it did not answer".into(),
+            })),
         },
         Err(e) => Err(failed(e.to_string())),
     };
@@ -379,6 +554,86 @@ mod tests {
         assert_eq!((said.status, said.detail.as_str()), (400, "Not logged in."));
         let empty = refusal(&json!({ "code": -32000, "message": " " }));
         assert_eq!(empty.detail, "The LLeMbas CLI refused.");
+    }
+
+    #[test]
+    fn a_request_of_the_clis_own_is_answered_method_not_found() {
+        let asked =
+            json!({ "jsonrpc": "2.0", "id": 7, "method": "_lembas/question", "params": {} });
+        let answer = not_served(&asked).unwrap();
+        assert_eq!(answer["id"], 7);
+        assert_eq!(answer["error"]["code"], -32601);
+        assert!(answer["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("_lembas/question"));
+        assert!(answer.get("result").is_none());
+        // An id of any kind is given back as it came.
+        let named = json!({ "id": "q-1", "method": "fs/read_text_file" });
+        assert_eq!(not_served(&named).unwrap()["id"], "q-1");
+        // A notification is not answered; nor is an answer.
+        assert_eq!(
+            not_served(&json!({ "method": "_lembas/event", "params": {} })),
+            None
+        );
+        assert_eq!(not_served(&json!({ "id": null, "method": "x" })), None);
+        assert_eq!(not_served(&json!({ "id": 3, "result": {} })), None);
+    }
+
+    #[test]
+    fn a_line_is_read_whole_or_skipped_whole() {
+        let text = format!("short\n{}\n\nafter\nlast", "x".repeat(50));
+        // (A small buffer, so that a line comes in several pieces.)
+        let mut from = BufReader::with_capacity(8, text.as_bytes());
+        let mut got = Vec::new();
+        loop {
+            match next_line(&mut from, 10).unwrap() {
+                Line::End => break,
+                line => got.push(line),
+            }
+        }
+        assert_eq!(
+            got,
+            [
+                Line::Text("short".into()),
+                Line::TooLong,
+                Line::Text(String::new()),
+                Line::Text("after".into()),
+                Line::Text("last".into()),
+            ]
+        );
+        // Exactly as long as allowed is kept; one byte more is not.
+        let mut edge = BufReader::with_capacity(4, &b"0123456789\n0123456789a\n"[..]);
+        assert_eq!(
+            next_line(&mut edge, 10).unwrap(),
+            Line::Text("0123456789".into())
+        );
+        assert_eq!(next_line(&mut edge, 10).unwrap(), Line::TooLong);
+        assert_eq!(next_line(&mut edge, 10).unwrap(), Line::End);
+        // A long line that the pipe ends in is too long all the same, and then it is the end.
+        let mut cut = BufReader::with_capacity(4, &b"0123456789abc"[..]);
+        assert_eq!(next_line(&mut cut, 10).unwrap(), Line::TooLong);
+        assert_eq!(next_line(&mut cut, 10).unwrap(), Line::End);
+    }
+
+    #[test]
+    fn the_clis_last_words_are_kept_and_only_the_last() {
+        let said = Said::default();
+        assert_eq!(said.last(), None);
+        assert_eq!(stopped(said.last()), "The LLeMbas CLI stopped.");
+        listen(&b"first\n\n  not logged in  \n"[..], &said);
+        assert!(said.ended.load(Ordering::SeqCst));
+        assert_eq!(said.last_words().as_deref(), Some("not logged in"));
+        assert_eq!(
+            stopped(said.last_words()),
+            "The LLeMbas CLI stopped: not logged in"
+        );
+        // No more than so many lines, and no more than so much of one.
+        let many: String = (0..SAID_LINES + 5).map(|n| format!("line {n}\n")).collect();
+        listen(many.as_bytes(), &said);
+        assert_eq!(said.lines.lock().unwrap().len(), SAID_LINES);
+        listen("é".repeat(SAID_LINE + 9).as_bytes(), &said);
+        assert_eq!(said.last().unwrap().chars().count(), SAID_LINE);
     }
 
     /// A stand-in for the CLI, in the shell: it answers the greeting (after `slow` seconds),

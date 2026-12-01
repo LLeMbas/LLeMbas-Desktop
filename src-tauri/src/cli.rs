@@ -10,6 +10,8 @@ use std::sync::OnceLock;
 
 use serde::Deserialize;
 
+use crate::settings;
+
 static BUNDLED: OnceLock<PathBuf> = OnceLock::new();
 
 /// Where the bundle put the CLI: the app's resource directory (`/usr/lib/llembas-desktop/` from
@@ -106,13 +108,16 @@ pub fn data_dir() -> PathBuf {
     dir("XDG_DATA_HOME", ".local/share")
 }
 
-/// Whether this computer is signed in to `server` (a base from `settings::normalise`).
+/// Whether this computer is signed in to `server`. Both addresses go through the one address
+/// rule first (`settings::same_server`): the CLI keeps the address the server gave of itself,
+/// the app the one that was typed, and the two may be spelled differently.
 pub fn linked_to(server: &str) -> bool {
     linked_in(&config_dir(), server)
 }
 
-/// The single LLeMbas instance the CLI is currently signed in to, as `(base_url, email)`.
-/// `None` when the CLI has no stored login.
+/// The single LLeMbas instance the CLI is currently signed in to, as `(base_url, email)`: the
+/// address by the one address rule (`settings::base_of`), the email as the CLI wrote it (empty
+/// where it wrote none). `None` when the CLI has no stored login.
 pub fn linked_instance() -> Option<(String, String)> {
     linked_instance_in(&config_dir())
 }
@@ -125,7 +130,7 @@ fn linked_instance_in(config: &Path) -> Option<(String, String)> {
         let base = i
             .get("base_url")
             .and_then(|b| b.as_str())
-            .map(|b| b.trim_end_matches('/').to_string())
+            .map(settings::base_of)
             .filter(|b| !b.is_empty())?;
         let email = i
             .get("email")
@@ -143,17 +148,49 @@ fn linked_in(config: &Path, server: &str) -> bool {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
         return false;
     };
-    let want = server.trim_end_matches('/');
     v.get("instances")
         .and_then(|i| i.as_object())
         .map(|all| {
             all.values().any(|i| {
                 i.get("base_url")
                     .and_then(|b| b.as_str())
-                    .is_some_and(|b| b.trim_end_matches('/') == want)
+                    .is_some_and(|b| settings::same_server(b, server))
             })
         })
         .unwrap_or(false)
+}
+
+/// How the CLI's login on this computer stands to one account of the app's.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Login {
+    /// The CLI has no login.
+    Absent,
+    /// The CLI is logged in to this account's server as this account -- or to this server
+    /// without having written whose login it is, which cannot be told apart.
+    Same,
+    /// The CLI is logged in to the same server as somebody else: their email.
+    OtherAccount(String),
+    /// The CLI is logged in to another server: its address.
+    OtherServer(String),
+}
+
+/// `login` (the CLI's, from `linked_instance`) against an account on `server`: `email` is whose
+/// it is, or None where nobody is known yet (before a sign-in), which compares the server
+/// alone. The server is compared by the one address rule; the email without regard to case.
+pub fn login_for(login: Option<&(String, String)>, server: &str, email: Option<&str>) -> Login {
+    let Some((base, theirs)) = login else {
+        return Login::Absent;
+    };
+    if !settings::same_server(base, server) {
+        return Login::OtherServer(base.clone());
+    }
+    let theirs = theirs.trim();
+    match email {
+        Some(ours) if !theirs.is_empty() && !theirs.eq_ignore_ascii_case(ours.trim()) => {
+            Login::OtherAccount(theirs.to_string())
+        }
+        _ => Login::Same,
+    }
 }
 
 /// The pid of a `lembas service run` already going on this computer (installed as a service,
@@ -175,12 +212,16 @@ fn running_in(state: &Path) -> Option<u32> {
 /// `service.json` in its state directory at every change: `connecting`, `linked`, `waiting`
 /// (not linked now, trying again; `detail` says why) or `stopped` (it will not try again;
 /// `detail` says why -- the server refused the token, or speaks another protocol). `pid` is the
-/// process that wrote it: a file left by an earlier run is not this one's word.
+/// process that wrote it: a file left by an earlier run is not this one's word. `code` is the
+/// same in one machine word (`linked`, `unreachable`, `signed_out`…), from a CLI that writes
+/// one: where it is there, the app decides by it and never by the sentence (`agent.rs`).
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct Link {
     pub state: String,
     #[serde(default)]
     pub detail: Option<String>,
+    #[serde(default)]
+    pub code: Option<String>,
     #[serde(default)]
     pub pid: u32,
     #[serde(default)]
@@ -272,7 +313,71 @@ mod tests {
         assert!(linked_in(&d, "https://ai.example"));
         assert!(linked_in(&d, "https://ai.example/"));
         assert!(!linked_in(&d, "https://other.example"));
+        // The CLI keeps the address the server gave of itself: spelled differently, the same.
+        assert!(linked_in(&d, "HTTPS://AI.Example:443/chat"));
+        assert!(!linked_in(&d, "http://ai.example"));
+        assert_eq!(
+            linked_instance_in(&d),
+            Some(("https://ai.example".to_string(), String::new()))
+        );
+        fs::write(
+            d.join("lembas.json"),
+            r#"{"instances":{"example":{"base_url":"https://AI.example/","email":"ada@example.org"}}}"#,
+        )
+        .unwrap();
+        assert!(linked_in(&d, "https://ai.example"));
+        assert_eq!(
+            linked_instance_in(&d),
+            Some((
+                "https://ai.example".to_string(),
+                "ada@example.org".to_string()
+            ))
+        );
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn whose_login_the_cli_holds_is_told_by_server_and_account() {
+        let ada = (
+            "https://ai.example".to_string(),
+            "ada@example.org".to_string(),
+        );
+        assert_eq!(
+            login_for(None, "https://ai.example", Some("ada@example.org")),
+            Login::Absent
+        );
+        assert_eq!(
+            login_for(Some(&ada), "https://AI.example/", Some("Ada@Example.org")),
+            Login::Same
+        );
+        // The same server, another person: never "linked" for this account.
+        assert_eq!(
+            login_for(Some(&ada), "https://ai.example", Some("grace@example.org")),
+            Login::OtherAccount("ada@example.org".into())
+        );
+        assert_eq!(
+            login_for(Some(&ada), "https://other.example", Some("ada@example.org")),
+            Login::OtherServer("https://ai.example".into())
+        );
+        // Before a sign-in nobody is known: the server alone is compared.
+        assert_eq!(
+            login_for(Some(&ada), "https://ai.example", None),
+            Login::Same
+        );
+        assert_eq!(
+            login_for(Some(&ada), "https://other.example", None),
+            Login::OtherServer("https://ai.example".into())
+        );
+        // A login written without its email cannot be told from this account's.
+        let unnamed = ("https://ai.example".to_string(), String::new());
+        assert_eq!(
+            login_for(
+                Some(&unnamed),
+                "https://ai.example",
+                Some("grace@example.org")
+            ),
+            Login::Same
+        );
     }
 
     #[test]
@@ -289,6 +394,7 @@ mod tests {
         assert_eq!(l.state, "waiting");
         assert_eq!(l.pid, 4242);
         assert_eq!(l.attempts, 3);
+        assert_eq!(l.code, None);
         assert!(l.detail.unwrap().starts_with("could not reach"));
         // `linked` carries no detail.
         fs::write(
@@ -297,6 +403,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(link_in(&d).unwrap().detail, None);
+        // A CLI that writes the machine word beside the sentence.
+        fs::write(
+            d.join("service.json"),
+            r#"{"state":"stopped","code":"signed_out","detail":"the server no longer accepts this sign-in","attempts":2,"pid":7}"#,
+        )
+        .unwrap();
+        assert_eq!(link_in(&d).unwrap().code.as_deref(), Some("signed_out"));
         fs::write(d.join("service.json"), "not json").unwrap();
         assert_eq!(link_in(&d), None);
         fs::remove_dir_all(&d).unwrap();

@@ -10,6 +10,10 @@
 //! waiting and why, stopped and why); before that, the line it printed; when it ends, its last
 //! line. A service the CLI says cannot go on (a refused token, no login) is not restarted every
 //! second: it waits until linking again starts it.
+//!
+//! Where the CLI writes a machine word beside its sentence (`code` in `service.json`), the state
+//! is decided by that word and the sentence is only shown. The sentence is read for its meaning
+//! only for a CLI that writes no word yet.
 
 use std::fs::{File, OpenOptions};
 use std::path::PathBuf;
@@ -20,11 +24,12 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use crate::cli;
+use crate::{cli, retry};
 
 /// The CLI's "updated on disk, start me again" exit status.
 const RESTART_FOR_UPDATE: i32 = 75;
-const BACKOFF: Duration = Duration::from_secs(10);
+/// How often to look whether this computer has been linked meanwhile.
+const LOOK_AGAIN: Duration = Duration::from_secs(10);
 const STOP_GRACE: Duration = Duration::from_secs(15);
 /// How long to wait before trying again after the CLI said trying again will not help.
 const REFUSED_WAIT: Duration = Duration::from_secs(300);
@@ -83,26 +88,63 @@ impl State {
         }
     }
 
-    /// Whether this is a state the CLI's own status file decides, while the process runs.
+    /// Whether this is a state the CLI's own status file decides, while the process runs: what
+    /// it says next replaces it. That holds for its "stopped" and "not logged in" too -- the
+    /// process is about to end then, and until it has, its file is still the word.
     fn told_by_cli(&self) -> bool {
         matches!(
             self,
-            State::Starting | State::Connecting | State::Running | State::Waiting(_)
+            State::Starting
+                | State::Connecting
+                | State::Running
+                | State::Waiting(_)
+                | State::Refused(_)
+                | State::NotLinked
         )
+    }
+}
+
+/// The CLI's machine words for a link that is not there *for now*: it goes on trying.
+const TRANSIENT: &[&str] = &["unreachable", "timeout", "tls_untrusted", "not_lembas"];
+
+/// The CLI's sentence for a stop, or -- where it gave none -- its machine word.
+fn said_or(why: String, code: &str) -> String {
+    if why.trim().is_empty() {
+        code.to_string()
+    } else {
+        why
     }
 }
 
 /// What the CLI's status says, as a state of the app's. `before`: the state shown now, so that a
 /// new dial after a failed one keeps the reason it is waiting (the CLI writes `connecting` at
 /// every try, `waiting` between them) instead of flickering between the two.
+///
+/// With a machine word (`code`) the word decides: `linked`, `connecting`, `not_logged_in`; a
+/// word for "not reachable for now" while the CLI goes on trying is waiting; and every other
+/// word -- one this app does not know included -- is a stop shown in the CLI's sentence, unless
+/// the CLI itself says it is still trying (`state: waiting`). Without one (an older CLI), its
+/// `state` decides as it always did.
 pub fn from_link(link: &cli::Link, before: &State) -> State {
     let why = link.detail.clone().unwrap_or_default();
+    let dialling = || match before {
+        State::Waiting(w) if link.attempts > 1 => State::Waiting(w.clone()),
+        _ => State::Connecting,
+    };
+    if let Some(code) = link.code.as_deref() {
+        let trying =
+            link.state == "waiting" || (TRANSIENT.contains(&code) && link.state != "stopped");
+        return match code {
+            "linked" => State::Running,
+            "connecting" => dialling(),
+            "not_logged_in" => State::NotLinked,
+            _ if trying => State::Waiting(said_or(why, code)),
+            _ => State::Refused(said_or(why, code)),
+        };
+    }
     match link.state.as_str() {
         "linked" => State::Running,
-        "connecting" => match before {
-            State::Waiting(w) if link.attempts > 1 => State::Waiting(w.clone()),
-            _ => State::Connecting,
-        },
+        "connecting" => dialling(),
         "waiting" => State::Waiting(why),
         "stopped" => State::Refused(why),
         _ => State::Starting,
@@ -113,17 +155,28 @@ pub fn from_link(link: &cli::Link, before: &State) -> State {
 /// file, with the server's reason) is `Refused`; no login for the server is `NotLinked`; any
 /// other reason it gave (a configuration that cannot work) is `Failed` -- never "refused", which
 /// is the server's word only. None when it said nothing.
+///
+/// A status with a machine word (`code`) is decided by the word alone: `not_logged_in` is
+/// `NotLinked`, every other stop is shown in the CLI's sentence. The line it printed is read for
+/// its meaning only where there is no word (an older CLI).
 fn ended_cleanly(stopped: Option<&cli::Link>, said: Option<&str>) -> Option<State> {
     if let Some(link) = stopped {
         let why = link.detail.clone().unwrap_or_default();
         // The CLI's advice to its terminal user ("sign in again: lembas login") is the app's
-        // Link button here.
+        // Link button here: cut from what is shown, never read for what happened.
         let why = why
             .split(" — sign in again")
             .next()
             .unwrap_or("")
             .trim()
             .to_string();
+        if let Some(code) = link.code.as_deref() {
+            return Some(if code == "not_logged_in" {
+                State::NotLinked
+            } else {
+                State::Refused(said_or(why, code))
+            });
+        }
         if !why.is_empty() && why != "stopped" {
             return Some(State::Refused(why));
         }
@@ -150,6 +203,8 @@ struct Inner {
     generation: u64,
     child: Option<Child>,
     state: State,
+    /// Since when the state is what it is.
+    since: Instant,
 }
 
 #[derive(Clone)]
@@ -167,6 +222,7 @@ impl Agent {
                 generation: 0,
                 child: None,
                 state: State::Off,
+                since: Instant::now(),
             })),
             notify: Arc::new(notify),
             log,
@@ -181,6 +237,13 @@ impl Agent {
         self.inner.lock().unwrap().wanted
     }
 
+    /// For how long the state has been what it is now: a link the CLI has only just called
+    /// linked is not yet one that is known to work (the CLI may say so before the server has
+    /// accepted it).
+    pub fn steady(&self) -> Duration {
+        self.inner.lock().unwrap().since.elapsed()
+    }
+
     fn set(&self, generation: u64, state: State) -> bool {
         let mut g = self.inner.lock().unwrap();
         if g.generation != generation {
@@ -188,6 +251,7 @@ impl Agent {
         }
         if g.state != state {
             g.state = state.clone();
+            g.since = Instant::now();
             drop(g);
             (self.notify)(&state);
         }
@@ -208,12 +272,16 @@ impl Agent {
     }
 
     fn supervise(&self, generation: u64, server: String) {
+        // A service that fails is started again on the one schedule every LLeMbas connection
+        // keeps (`retry.rs`): sooner at first, a minute apart at most, and from the start again
+        // only once a run has lasted.
+        let mut backoff = retry::Backoff::default();
         loop {
             if !cli::linked_to(&server) {
                 if !self.set(generation, State::NotLinked) {
                     return;
                 }
-                self.pause(generation, BACKOFF);
+                self.pause(generation, LOOK_AGAIN);
                 continue;
             }
             if let Some(pid) = cli::running_service().filter(|p| Some(*p) != self.child_pid()) {
@@ -253,11 +321,12 @@ impl Agent {
                     ) {
                         return;
                     }
-                    self.pause(generation, BACKOFF);
+                    self.pause(generation, backoff.after(Duration::ZERO));
                     continue;
                 }
             };
             let pid = child.id();
+            let began = Instant::now();
             {
                 let mut g = self.inner.lock().unwrap();
                 if g.generation != generation {
@@ -274,6 +343,7 @@ impl Agent {
             }
             g.child = None;
             drop(g);
+            let ran = began.elapsed();
             let said = last_line(&self.log, from);
             match code {
                 Some(RESTART_FOR_UPDATE) => continue,
@@ -289,7 +359,7 @@ impl Agent {
                             }
                             self.pause(generation, REFUSED_WAIT);
                         }
-                        None => self.pause(generation, Duration::from_secs(1)),
+                        None => self.pause(generation, backoff.after(ran)),
                     }
                 }
                 other => {
@@ -301,7 +371,7 @@ impl Agent {
                     if !self.set(generation, State::Failed(why)) {
                         return;
                     }
-                    self.pause(generation, BACKOFF);
+                    self.pause(generation, backoff.after(ran));
                 }
             }
         }
@@ -403,6 +473,7 @@ impl Agent {
         let mut g = self.inner.lock().unwrap();
         if g.state != State::Off {
             g.state = State::Off;
+            g.since = Instant::now();
             drop(g);
             (self.notify)(&State::Off);
         }
@@ -489,9 +560,131 @@ mod tests {
         cli::Link {
             state: state.into(),
             detail: detail.map(String::from),
+            code: None,
             pid: 1,
             attempts,
         }
+    }
+
+    /// The same from a CLI that writes its machine word beside the sentence.
+    fn coded(state: &str, code: &str, detail: Option<&str>) -> cli::Link {
+        cli::Link {
+            code: Some(code.into()),
+            ..link(state, detail, 1)
+        }
+    }
+
+    #[test]
+    fn with_a_machine_word_the_word_decides_and_the_sentence_is_only_shown() {
+        let s = State::Starting;
+        // The sentences here say the opposite of the words, on purpose: none is read.
+        assert_eq!(
+            from_link(&coded("linked", "linked", Some("not logged in")), &s),
+            State::Running
+        );
+        assert_eq!(
+            from_link(&coded("connecting", "connecting", None), &s),
+            State::Connecting
+        );
+        assert_eq!(
+            from_link(&coded("stopped", "not_logged_in", Some("linked")), &s),
+            State::NotLinked
+        );
+        // Not reachable for now, while the CLI goes on trying: waiting, in its sentence.
+        for code in ["unreachable", "timeout", "tls_untrusted", "not_lembas"] {
+            assert_eq!(
+                from_link(&coded("waiting", code, Some("no answer")), &s),
+                State::Waiting("no answer".into()),
+                "{code}"
+            );
+            assert_eq!(
+                from_link(&coded("stopped", code, Some("gave up")), &s),
+                State::Refused("gave up".into()),
+                "{code}"
+            );
+        }
+        // Stops that do not heal by themselves, and a word this app does not know: stopped,
+        // showing the sentence -- or the word, where there is no sentence.
+        for code in [
+            "signed_out",
+            "replaced",
+            "not_allowed",
+            "disabled",
+            "server_too_old",
+            "client_too_old",
+            "a_word_of_tomorrow",
+        ] {
+            assert_eq!(
+                from_link(&coded("stopped", code, Some("in words")), &s),
+                State::Refused("in words".into()),
+                "{code}"
+            );
+            assert_eq!(
+                from_link(&coded("stopped", code, None), &s),
+                State::Refused(code.into()),
+                "{code}"
+            );
+        }
+        // ...unless the CLI itself says it is still trying.
+        assert_eq!(
+            from_link(&coded("waiting", "a_word_of_tomorrow", Some("soon")), &s),
+            State::Waiting("soon".into())
+        );
+        // Never running on anything but the word for it.
+        for code in ["connecting", "unreachable", "signed_out", "?"] {
+            assert_ne!(from_link(&coded("linked", code, None), &s), State::Running);
+        }
+    }
+
+    #[test]
+    fn a_service_that_ended_is_read_by_its_word_before_its_sentence() {
+        let signed_out = coded(
+            "stopped",
+            "signed_out",
+            Some("the server no longer accepts this sign-in — sign in again: lembas login"),
+        );
+        assert_eq!(
+            ended_cleanly(Some(&signed_out), None),
+            Some(State::Refused(
+                "the server no longer accepts this sign-in".into()
+            ))
+        );
+        // The word says no login, whatever the sentence and the last line say.
+        let no_login = coded("stopped", "not_logged_in", Some("refused by the server"));
+        assert_eq!(
+            ended_cleanly(Some(&no_login), Some("lembas service: something else")),
+            Some(State::NotLinked)
+        );
+        // A word and no sentence: the word is what is shown.
+        assert_eq!(
+            ended_cleanly(Some(&coded("stopped", "replaced", None)), None),
+            Some(State::Refused("replaced".into()))
+        );
+    }
+
+    #[test]
+    fn what_the_cli_says_next_replaces_its_stop_while_it_still_runs() {
+        assert!(State::Refused("x".into()).told_by_cli());
+        assert!(State::NotLinked.told_by_cli());
+        assert!(State::Waiting("x".into()).told_by_cli());
+        assert!(!State::Off.told_by_cli());
+        assert!(!State::Failed("x".into()).told_by_cli());
+    }
+
+    #[test]
+    fn the_state_knows_since_when_it_is_what_it_is() {
+        let a = Agent::new(
+            std::env::temp_dir().join("llembas-agent-steady.log"),
+            |_| {},
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(a.steady() >= Duration::from_millis(200));
+        // The same state said again is not a change...
+        assert!(a.set(0, State::Off));
+        assert!(a.steady() >= Duration::from_millis(200));
+        // ...another one is.
+        assert!(a.set(0, State::Running));
+        assert!(a.steady() < Duration::from_millis(200));
     }
 
     #[test]

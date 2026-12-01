@@ -62,8 +62,10 @@ pub fn save(config_dir: &Path, s: &Settings) -> std::io::Result<()> {
 }
 
 /// An address as typed (`ai.example`, `https://ai.example/`, `http://10.1.2.3:8080/chat`)
-/// as a base: https unless it says http, scheme and host and port only. The same rule as
-/// `lembas login`, so both name the instance alike.
+/// as a base. The one rule every LLeMbas product names a server by: trimmed; `https://` where
+/// no scheme is given (a scheme is read whatever its case); http and https only; the scheme,
+/// the host in lower case and a port that is not the scheme's own are kept; a path, a query, a
+/// fragment and a trailing slash are dropped.
 pub fn normalise(address: &str) -> Result<String, String> {
     let a = address.trim();
     if a.is_empty() {
@@ -85,6 +87,18 @@ pub fn normalise(address: &str) -> Result<String, String> {
     })
 }
 
+/// An address somebody else wrote down (the CLI's login, a saved account), for comparing: by
+/// the same rule where it is an address, else as it stands without its trailing slash. Never an
+/// error -- what is compared here was not typed by the person.
+pub fn base_of(address: &str) -> String {
+    normalise(address).unwrap_or_else(|_| address.trim().trim_end_matches('/').to_string())
+}
+
+/// Whether two addresses name the same server: both through the one rule first.
+pub fn same_server(a: &str, b: &str) -> bool {
+    base_of(a) == base_of(b)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -102,6 +116,53 @@ mod tests {
         );
         assert!(normalise("").is_err());
         assert!(normalise("ftp://ai.example").is_err());
+    }
+
+    #[test]
+    fn the_address_rule_is_the_one_every_product_uses() {
+        // A scheme whatever its case; the host in lower case.
+        assert_eq!(
+            normalise("HTTPS://Ai.Example").unwrap(),
+            "https://ai.example"
+        );
+        assert_eq!(normalise("Http://AI.example").unwrap(), "http://ai.example");
+        assert_eq!(normalise("AI.Example").unwrap(), "https://ai.example");
+        // The scheme's own port is not kept; another one is.
+        assert_eq!(
+            normalise("https://ai.example:443/").unwrap(),
+            "https://ai.example"
+        );
+        assert_eq!(
+            normalise("http://ai.example:80").unwrap(),
+            "http://ai.example"
+        );
+        assert_eq!(
+            normalise("ai.example:8443").unwrap(),
+            "https://ai.example:8443"
+        );
+        // A path, a query, a fragment and trailing slashes are dropped.
+        assert_eq!(
+            normalise("https://ai.example/chat/?x=1#top").unwrap(),
+            "https://ai.example"
+        );
+        assert_eq!(normalise("  ai.example//  ").unwrap(), "https://ai.example");
+        // Only http and https.
+        assert!(normalise("ws://ai.example").is_err());
+        assert!(normalise("   ").is_err());
+    }
+
+    #[test]
+    fn two_addresses_are_compared_through_the_rule() {
+        assert!(same_server("https://ai.example", "https://AI.example/"));
+        assert!(same_server("ai.example", "https://ai.example:443"));
+        assert!(!same_server("http://ai.example", "https://ai.example"));
+        assert!(!same_server("https://ai.example", "https://other.example"));
+        assert!(!same_server(
+            "https://ai.example",
+            "https://ai.example:8443"
+        ));
+        // What is not an address at all is compared as it stands.
+        assert_eq!(base_of("not an address/"), "not an address");
     }
 
     #[test]

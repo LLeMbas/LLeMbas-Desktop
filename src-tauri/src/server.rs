@@ -1,11 +1,14 @@
 //! The server this app is a front end to: whether it is one this app can talk to, the app's own
 //! sign-in to it, and every request the app's pages make to it.
 //!
-//! - **Discovery** (`/.well-known/lembas.json`) decides first. LLeMbas Desktop 1.0 needs a
-//!   LLeMbas 2.0 server: one that speaks link protocol 3 and has the app's door (`/api/v2`) in
-//!   version 2. That is checked by `app_api`, not by the server's version number, which says 2
-//!   only from its first 2.0 release on. An older server is refused with a sentence that says
-//!   which side to update, before anything is signed in.
+//! - **Discovery** (`/.well-known/lembas.json`) decides first, one surface at a time. The app
+//!   itself uses the app's door (`/api/v2`), and needs it in version 2: that is checked by
+//!   `app_api`, not by the server's version number, which says 2 only from its first 2.0 release
+//!   on. A server with an older door is refused before anything is signed in, one with a newer
+//!   door too -- each with a sentence that says which side to update. The link protocol is the
+//!   agent's surface (the bundled CLI speaks 3), not the app's: a server that does not list it
+//!   is still one the app signs in to, and only linking this computer is refused, again saying
+//!   which side is the older one.
 //! - **The app's sign-in** is the server's device login (RFC 8628), the same one `lembas login`
 //!   uses, for `app models`: "read and write your chats, as the web interface does", and the
 //!   speech routes. **One approval, two tokens**: where discovery says
@@ -30,7 +33,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// The link protocol a 2.0 server speaks (harness spec `acp.md`, *Versions*).
+/// The link protocol the bundled CLI speaks (harness spec `acp.md`, *Versions*): what the
+/// agent on this computer needs of the server, and nothing the app's own requests use.
 pub const NEEDS_PROTOCOL: i64 = 3;
 /// The `/api/v2` contract this app is written against: discovery's `app_api`. A lower number is
 /// a server before 2.0 (its chats carry what this app no longer reads, and it has no `show`
@@ -58,6 +62,10 @@ pub struct Discovery {
     /// The server gives the agent's token from the app's own approval
     /// (`login.device.agent_scope`): one approval, not two.
     pub one_approval: bool,
+    /// Why this computer cannot be linked to this server for the agent, where it cannot: the
+    /// server lists no link protocol the bundled CLI speaks. The sentence says which side to
+    /// update. None: it can.
+    pub agent_refused: Option<String>,
 }
 
 /// Every request is made by one of these. The token goes to the server it was given by and
@@ -129,9 +137,31 @@ pub fn discover(base: &str) -> Result<Discovery, String> {
     check(&body, base)
 }
 
-/// The checks, on discovery's answer: a LLeMbas server, a 2.0 one (protocol 3, and the app
-/// door in version 2), with an app door whose version this app knows. The server's version
-/// number is not checked: a 2.0 server in the making still says 1.7 until its first beta.
+/// The link's side of the check, for the agent on this computer: None where the server lists
+/// the protocol the bundled CLI speaks. Else a sentence that names the older side -- the server
+/// where its protocols are all lower (or it lists none), this app where they are all higher.
+pub fn link_refusal(protocols: &[i64], base: &str, runs: &str) -> Option<String> {
+    if protocols.contains(&NEEDS_PROTOCOL) {
+        return None;
+    }
+    let newer = !protocols.is_empty() && protocols.iter().all(|p| *p > NEEDS_PROTOCOL);
+    Some(if newer {
+        format!(
+            "{base} speaks a newer link protocol than the LLeMbas CLI in LLeMbas Desktop {} does (protocol {NEEDS_PROTOCOL}). Update LLeMbas Desktop to link this computer.",
+            env!("CARGO_PKG_VERSION")
+        )
+    } else {
+        format!(
+            "{base} runs {runs}, which does not speak link protocol {NEEDS_PROTOCOL}. Update the server to link this computer."
+        )
+    })
+}
+
+/// The checks, on discovery's answer, each surface by its own number: a LLeMbas server, with
+/// the app's door in the version this app is written against (`app_api`: lower is a server to
+/// update, higher an app to update). The link protocol is the agent's surface and refuses only
+/// the linking (`Discovery::agent_refused`). The server's version number is not checked: a 2.0
+/// server in the making still says 1.7 until its first beta.
 pub fn check(body: &Value, base: &str) -> Result<Discovery, String> {
     if body.get("service").and_then(Value::as_str) != Some("lembas") {
         return Err(format!("{base} is not a LLeMbas server."));
@@ -151,13 +181,12 @@ pub fn check(body: &Value, base: &str) -> Result<Discovery, String> {
             .collect(),
     };
     let app_api = body.get("app_api").and_then(Value::as_i64).unwrap_or(0);
-    let new_enough = protocols.contains(&NEEDS_PROTOCOL) && app_api >= APP_API;
-    if !new_enough {
-        let runs = if version.is_empty() {
-            "an older LLeMbas".to_string()
-        } else {
-            format!("LLeMbas {version}")
-        };
+    let runs = if version.is_empty() {
+        "an older LLeMbas".to_string()
+    } else {
+        format!("LLeMbas {version}")
+    };
+    if app_api < APP_API {
         return Err(format!(
             "{base} runs {runs}. LLeMbas Desktop {} needs a LLeMbas 2.0 server or later: update the server, or keep using LLeMbas Desktop 0.7 with this one.",
             env!("CARGO_PKG_VERSION")
@@ -200,6 +229,7 @@ pub fn check(body: &Value, base: &str) -> Result<Discovery, String> {
             .and_then(|d| d.get("agent_scope"))
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        agent_refused: link_refusal(&protocols, base, &runs),
     })
 }
 
@@ -371,7 +401,8 @@ fn code_request_for(host: &str, ask: Ask) -> Value {
         format!("LLeMbas Desktop on {host}")
     };
     let mut body = serde_json::json!({
-        "client_id": format!("llembas-desktop {}", env!("CARGO_PKG_VERSION")),
+        // The one name this app goes by, as in its `User-Agent`: `llembas-desktop/<version>`.
+        "client_id": format!("llembas-desktop/{}", env!("CARGO_PKG_VERSION")),
         "device_name": device_name,
         "device_platform": platform,
         "scope": APP_SCOPE,
@@ -1741,6 +1772,7 @@ mod tests {
         assert_eq!(d.name, "Example");
         assert_eq!(d.device_token, "https://ai.example/api/device/token");
         assert!(d.one_approval);
+        assert_eq!(d.agent_refused, None);
         // A server in the making still says 1.7 until its first 2.0 beta: `app_api` decides.
         let mut dev = two_oh();
         dev["version"] = json!("1.7.2");
@@ -1764,6 +1796,11 @@ mod tests {
         assert_eq!(both["agent_scope"], "models memory link");
         assert_eq!(both["device_host"], "workbench");
         assert_eq!(both["device_name"], "LLeMbas Desktop on workbench");
+        // The app's one name, as in its User-Agent: `llembas-desktop/<version>`.
+        assert_eq!(
+            both["client_id"],
+            format!("llembas-desktop/{}", env!("CARGO_PKG_VERSION"))
+        );
         let app_only = code_request("workbench", false);
         assert_eq!(app_only["scope"], "app models");
         assert!(app_only.get("agent_scope").is_none());
@@ -1811,19 +1848,55 @@ mod tests {
         early["app_api"] = json!(1);
         let why = check(&early, "https://ai.example").unwrap_err();
         assert!(why.contains("needs a LLeMbas 2.0 server"), "{why}");
-        // The app door without protocol 3 is not one either.
+        assert!(why.contains("update the server"), "{why}");
+    }
+
+    #[test]
+    fn the_link_protocol_refuses_only_the_linking_and_names_the_older_side() {
+        // The app's door in the right version, the link protocol not: the app signs in, and
+        // only linking this computer is refused -- the server is the older side here.
         let mut odd = two_oh();
         odd["protocols"] = json!([1, 2]);
-        assert!(check(&odd, "https://ai.example").is_err());
+        let why = check(&odd, "https://ai.example")
+            .unwrap()
+            .agent_refused
+            .unwrap();
+        assert!(why.contains("Update the server"), "{why}");
+        assert!(!why.contains("Update LLeMbas Desktop"), "{why}");
+        // A server that has moved on to a later protocol: this app is the older side.
+        let mut ahead = two_oh();
+        ahead["protocols"] = json!([4, 5]);
+        let why = check(&ahead, "https://ai.example")
+            .unwrap()
+            .agent_refused
+            .unwrap();
+        assert!(why.contains("Update LLeMbas Desktop"), "{why}");
+        assert!(!why.contains("pdate the server"), "{why}");
+        // One that still lists 3 beside a later one is linked to as before.
+        let mut both = two_oh();
+        both["protocols"] = json!([3, 4]);
+        assert_eq!(
+            check(&both, "https://ai.example").unwrap().agent_refused,
+            None
+        );
+        // A server before `protocols` says the one it speaks in `protocol`.
+        assert_eq!(link_refusal(&[3], "x", "y"), None);
+        assert!(link_refusal(&[], "x", "LLeMbas 1.7.3")
+            .unwrap()
+            .contains("Update the server"));
+        assert!(link_refusal(&[2, 4], "x", "y")
+            .unwrap()
+            .contains("Update the server"));
     }
 
     #[test]
     fn an_app_interface_this_app_does_not_know_is_refused() {
         let mut newer = two_oh();
         newer["app_api"] = json!(APP_API + 1);
-        assert!(check(&newer, "https://ai.example")
-            .unwrap_err()
-            .contains("Update LLeMbas Desktop"));
+        let why = check(&newer, "https://ai.example").unwrap_err();
+        assert!(why.contains("Update LLeMbas Desktop"), "{why}");
+        // The server is the newer side: nothing tells the person to update it.
+        assert!(!why.contains("pdate the server"), "{why}");
         let mut none = two_oh();
         none.as_object_mut().unwrap().remove("app_api");
         assert!(check(&none, "https://ai.example").is_err());

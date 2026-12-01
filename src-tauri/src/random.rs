@@ -38,6 +38,16 @@ pub fn hex(bytes: usize) -> String {
     raw.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// A number from 0 to 1 from the same generator: where in a span of time something falls (a
+/// wait's jitter, `retry.rs`), so that two copies of the app do not wait the same.
+pub fn unit() -> f64 {
+    let mut raw = [0u8; 4];
+    if from_system(&mut raw).is_err() {
+        from_std(&mut raw);
+    }
+    f64::from(u32::from_le_bytes(raw)) / f64::from(u32::MAX)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -52,6 +62,10 @@ mod tests {
             .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)));
         assert_ne!(a, b);
         assert_eq!(hex(0), "");
+        for _ in 0..32 {
+            let at = unit();
+            assert!((0.0..=1.0).contains(&at), "{at}");
+        }
         // The fallback fills every byte asked for, whatever the length.
         let mut odd = [0u8; 13];
         from_std(&mut odd);
