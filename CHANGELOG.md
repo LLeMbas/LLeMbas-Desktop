@@ -6,6 +6,10 @@ All notable changes to LLeMbas Desktop. The format follows
 
 ## Unreleased
 
+## [1.0.0-beta.18] — 2026-12-01
+
+Carries LLeMbas CLI 2.0.0-beta.18.
+
 The connection round: one way for LLeMbas Desktop to find, name, trust and stay connected to a
 server, the same as the other LLeMbas products keep.
 
