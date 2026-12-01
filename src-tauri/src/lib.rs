@@ -238,6 +238,8 @@ struct AccountSummary {
     active: bool,
     default: bool,
     agent_linked: bool,
+    /// The CA file its server was given: the path, or empty.
+    ca: String,
 }
 
 /// The CLI's login on this computer where it is not the account's in the window: another
@@ -261,6 +263,8 @@ struct Status {
     server: Option<String>,
     /// What discovery said about it, once it passed.
     discovery: Option<Discovery>,
+    /// The CA file the chosen server was given (before a sign-in too): the path, or empty.
+    ca: String,
     refused: Option<String>,
     /// Discovery has answered (or failed) for the chosen server.
     checked: bool,
@@ -295,17 +299,27 @@ fn resolve_default(accounts: &[Account], wanted: Option<&str>) -> Option<String>
 }
 
 /// The CLI's login against the account in the window -- or, before anybody is signed in, against
-/// the chosen server alone.
+/// the chosen server alone. `said`: what that server calls itself (`Discovery::said_base`),
+/// which a CLI login from before the CLI kept the typed address names it by.
 fn agent_login(
     login: Option<&(String, String)>,
     account: Option<&Account>,
     server: Option<&str>,
+    said: Option<&str>,
 ) -> cli::Login {
     match (account, server) {
-        (Some(a), _) => cli::login_for(login, &a.server, Some(a.email.as_str())),
-        (None, Some(server)) => cli::login_for(login, server, None),
+        (Some(a), _) => cli::login_for(login, &a.server, said, Some(a.email.as_str())),
+        (None, Some(server)) => cli::login_for(login, server, said, None),
         (None, None) => cli::Login::Absent,
     }
+}
+
+/// What the server at `server` calls itself, where discovery of it is at hand: the advisory
+/// address a CLI login may be filed under.
+fn said_base<'a>(discovery: Option<&'a Discovery>, server: &str) -> Option<&'a str> {
+    discovery
+        .filter(|d| settings::same_server(&d.base, server))
+        .and_then(|d| d.said_base.as_deref())
 }
 
 /// The CLI's login as the page is told of it, where it is somebody else's or somewhere else.
@@ -341,9 +355,12 @@ fn status(app: &App) -> Status {
             let id = a.id();
             // By server and by account, both: the same server as another person is not
             // this account's link.
-            let agent_linked =
-                cli::login_for(cli_linked.as_ref(), &a.server, Some(a.email.as_str()))
-                    == cli::Login::Same;
+            let agent_linked = cli::login_for(
+                cli_linked.as_ref(),
+                &a.server,
+                said_base(discovery.as_ref(), &a.server),
+                Some(a.email.as_str()),
+            ) == cli::Login::Same;
             AccountSummary {
                 active: active_id.as_deref() == Some(id.as_str()),
                 default: default_id.as_deref() == Some(id.as_str()),
@@ -353,14 +370,21 @@ fn status(app: &App) -> Status {
                 email: a.email.clone(),
                 name: a.name.clone(),
                 agent_linked,
+                ca: a.ca.clone(),
             }
         })
         .collect();
+    let window_server = active_acc
+        .as_ref()
+        .map(|a| a.server.as_str())
+        .or(s.server.as_deref());
     let ours = agent_login(
         cli_linked.as_ref(),
         active_acc.as_ref(),
         s.server.as_deref(),
+        window_server.and_then(|server| said_base(discovery.as_ref(), server)),
     );
+    let ca = s.server.as_deref().map(server::ca_of).unwrap_or_default();
     Status {
         version: env!("CARGO_PKG_VERSION"),
         linked: ours == cli::Login::Same,
@@ -368,6 +392,7 @@ fn status(app: &App) -> Status {
         checked: s.server.is_none() || discovery.is_some() || refused.is_some(),
         server: s.server,
         discovery,
+        ca,
         refused,
         account: active_acc.as_ref().map(Account::public),
         accounts,
@@ -461,10 +486,93 @@ async fn recheck_server(handle: AppHandle) -> Result<Status, String> {
     Ok(status_of(&handle))
 }
 
+/// Give the server at `base` the CA file `ca` before it is asked anything: a path trusts that
+/// file beside the system's store, an empty one takes the trust away, None leaves it as it is.
+/// A file that cannot be used is said in words, here, where it was chosen.
+fn apply_ca(base: &str, ca: Option<&str>) -> Result<(), String> {
+    match ca {
+        Some(ca) => server::trust(base, ca),
+        None => Ok(()),
+    }
+}
+
+/// Keep the CA file's path with every saved account of the server at `base`, as that server
+/// is trusted now (`accounts.json`: the path only, never the file's contents).
+fn keep_ca(app: &App, base: &str) {
+    let ca = server::ca_of(base);
+    {
+        let mut stored = app.accounts.lock().unwrap();
+        let mut changed = false;
+        for a in stored.iter_mut() {
+            if settings::same_server(&a.server, base) && a.ca != ca {
+                a.ca = ca.clone();
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = server::save_accounts(&app.config_dir, &stored);
+        }
+    }
+    let mut active = app.account.lock().unwrap();
+    if let Some(a) = active.as_mut() {
+        if settings::same_server(&a.server, base) {
+            a.ca = ca;
+        }
+    }
+}
+
+/// Choose a server's CA file in the system's dialog: its path, once it has been read as a PEM
+/// file of certificates -- or why it is not one, in words. None when the dialog was cancelled.
+/// Nothing is trusted by this; the path is then given with the server's address.
+#[tauri::command]
+async fn choose_ca(handle: AppHandle) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let picked = handle
+            .dialog()
+            .file()
+            .set_title("The CA file of your server (PEM)")
+            .blocking_pick_file();
+        let Some(path) = picked.and_then(|p| p.into_path().ok()) else {
+            return Ok(None);
+        };
+        let path = path.to_string_lossy().into_owned();
+        server::read_ca(&path)?;
+        Ok(Some(path))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Give a saved account's server a CA file (`ca`: its path), or take it away (empty). It is
+/// the server's: every saved account of that server gets it.
+#[tauri::command]
+async fn set_account_ca(handle: AppHandle, id: String, ca: String) -> Result<Status, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let app = handle.state::<App>();
+        let found = app
+            .accounts
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|a| a.id() == id)
+            .map(|a| a.server.clone());
+        let Some(base) = found else {
+            return Err("No such saved account.".to_string());
+        };
+        server::trust(&base, &ca)?;
+        keep_ca(&app, &base);
+        announce(&handle);
+        Ok(status_of(&handle))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// Check that `address` is a LLeMbas 2.0 server without changing the active account.
 #[tauri::command]
-async fn probe_server(address: String) -> Result<Discovery, String> {
+async fn probe_server(address: String, ca: Option<String>) -> Result<Discovery, String> {
     let base = settings::normalise(&address)?;
+    apply_ca(&base, ca.as_deref())?;
     tauri::async_runtime::spawn_blocking(move || server::discover(&base))
         .await
         .map_err(|e| e.to_string())?
@@ -472,13 +580,19 @@ async fn probe_server(address: String) -> Result<Discovery, String> {
 
 /// Check that `address` is a LLeMbas 2.0 server and remember it. A refused one is not kept.
 #[tauri::command]
-async fn set_server(handle: AppHandle, address: String) -> Result<Status, String> {
+async fn set_server(
+    handle: AppHandle,
+    address: String,
+    ca: Option<String>,
+) -> Result<Status, String> {
     let base = settings::normalise(&address)?;
+    apply_ca(&base, ca.as_deref())?;
     let probe = base.clone();
     let d = tauri::async_runtime::spawn_blocking(move || server::discover(&probe))
         .await
         .map_err(|e| e.to_string())??;
     let app = handle.state::<App>();
+    keep_ca(&app, &d.base);
     let before = app.settings().server;
     app.update(|s| s.server = Some(d.base.clone()))?;
     if before.as_deref() != Some(d.base.as_str()) {
@@ -501,6 +615,8 @@ async fn set_server(handle: AppHandle, address: String) -> Result<Status, String
 /// Save a newly approved account, updating `accounts.json` and default/active pointers.
 fn persist_signed_in(app: &App, mut account: Account, d: &Discovery) -> Result<Account, String> {
     account.instance_name = d.name.clone();
+    // The CA file the server was given for this sign-in is kept with it.
+    account.ca = server::ca_of(&d.base);
     let id = account.id();
     let next_default = {
         let mut stored = app.accounts.lock().unwrap();
@@ -567,11 +683,26 @@ fn set_default_account(handle: AppHandle, id: String) -> Result<Status, String> 
 
 /// Remove a saved account by `id`, revoking its token and switching to the next saved
 /// account if it was active (or returning to setup when none remain).
-fn remove_account_blocking(handle: &AppHandle, id: &str, revoke: bool) -> Result<Status, String> {
+///
+/// `only`: the token the account must still hold for it to be removed -- a token the server
+/// refused forgets the sign-in it is, and never a newer one of the same account (signed in
+/// again while the refusal was on its way).
+fn remove_account_blocking(
+    handle: &AppHandle,
+    id: &str,
+    revoke: bool,
+    only: Option<&str>,
+) -> Result<Status, String> {
     let app = handle.state::<App>();
     let was_active = app.active_account_id().as_deref() == Some(id);
     let (removed, next_default, fallback) = {
         let mut stored = app.accounts.lock().unwrap();
+        if let Some(token) = only {
+            if !stored.iter().any(|a| a.id() == id && a.token == token) {
+                drop(stored);
+                return Ok(status_of(handle));
+            }
+        }
         let removed = server::remove_account_by_id(&mut stored, id);
         if removed.is_some() {
             let _ = server::save_accounts(&app.config_dir, &stored);
@@ -617,15 +748,16 @@ fn remove_account_blocking(handle: &AppHandle, id: &str, revoke: bool) -> Result
 #[tauri::command]
 async fn remove_account(handle: AppHandle, id: String) -> Result<Status, String> {
     let h = handle.clone();
-    tauri::async_runtime::spawn_blocking(move || remove_account_blocking(&h, &id, true))
+    tauri::async_runtime::spawn_blocking(move || remove_account_blocking(&h, &id, true, None))
         .await
         .map_err(|e| e.to_string())?
 }
 
 /// Add another account or instance without disturbing the active session until approved.
 #[tauri::command]
-fn add_sign_in(handle: AppHandle, address: String) -> Result<(), String> {
+fn add_sign_in(handle: AppHandle, address: String, ca: Option<String>) -> Result<(), String> {
     let base = settings::normalise(&address)?;
+    apply_ca(&base, ca.as_deref())?;
     let app = handle.state::<App>();
     let cancel = Arc::new(AtomicBool::new(false));
     {
@@ -738,7 +870,7 @@ fn sign_in(handle: AppHandle) -> Result<(), String> {
         let host = cli::hostname().unwrap_or_default();
         // Who signs in is not known yet: only the server can be compared here.
         let cli_other = matches!(
-            cli::login_for(cli::linked_instance().as_ref(), &d.base, None),
+            cli::login_for(cli::linked_instance().as_ref(), &d.base, None, None),
             cli::Login::OtherServer(_)
         );
         let with_agent = d.one_approval
@@ -783,9 +915,12 @@ fn sign_in(handle: AppHandle) -> Result<(), String> {
         announce(&handle);
         if let Some((token, email)) = agent_token {
             // Whose the computer's link is, now that the approval has said who signed in.
+            // (By the typed address alone, not by what the server calls itself: an agent's token
+            // is handed over only where the CLI's login is plainly this server's.)
             let login = cli::login_for(
                 cli::linked_instance().as_ref(),
                 &d.base,
+                None,
                 Some(email.as_str()),
             );
             if !may_hand_over(&login, link_steady(&app)) {
@@ -821,7 +956,8 @@ async fn sign_out(handle: AppHandle) {
     };
     let h = handle.clone();
     let _ =
-        tauri::async_runtime::spawn_blocking(move || remove_account_blocking(&h, &id, true)).await;
+        tauri::async_runtime::spawn_blocking(move || remove_account_blocking(&h, &id, true, None))
+            .await;
 }
 
 /// The saved account `token` is the sign-in of: its id. None for a token no account holds (any
@@ -833,12 +969,15 @@ fn account_of_token(accounts: &[Account], token: &str) -> Option<String> {
     accounts.iter().find(|a| a.token == token).map(Account::id)
 }
 
-/// The server refused `token` (401): it was revoked, or expired. That concerns the account
+/// The server refused `token`: it was revoked, or expired. Called only for the server's own
+/// refusal (`ApiError::refused`: a 401 with the server's challenge) -- a 401 handed on from a
+/// provider behind the server says nothing of this app's sign-in. It concerns the account
 /// whose token was sent, and no other -- never "the account in the window", which may be another
 /// one by the time the answer comes (a request in flight across a switch, the events stream of
 /// the account before, a notification's action for an account that is not the open one). That
 /// account is forgotten, so that another saved one takes over or the page asks to sign in
-/// again; every other account stays as it is. A token no account holds any more forgets nobody.
+/// again; every other account stays as it is. A token no account holds any more forgets nobody:
+/// a late refusal of an old token does not sign out the same account's newer sign-in.
 fn token_refused(handle: &AppHandle, token: &str) {
     let app = handle.state::<App>();
     let id = account_of_token(&app.accounts.lock().unwrap(), token);
@@ -846,8 +985,9 @@ fn token_refused(handle: &AppHandle, token: &str) {
         return;
     };
     let h = handle.clone();
+    let token = token.to_string();
     std::thread::spawn(move || {
-        let _ = remove_account_blocking(&h, &id, false);
+        let _ = remove_account_blocking(&h, &id, false, Some(&token));
     });
 }
 
@@ -869,7 +1009,7 @@ async fn api(
     })
     .await
     .map_err(|e| ApiError::new(0, e.to_string()))?;
-    if matches!(&result, Err(e) if e.status == 401) {
+    if matches!(&result, Err(e) if e.refused) {
         token_refused(&handle, &sent);
     }
     result
@@ -886,7 +1026,7 @@ async fn api_text(handle: AppHandle, path: String) -> Result<String, ApiError> {
         tauri::async_runtime::spawn_blocking(move || server::request_text(&app_url, &token, &path))
             .await
             .map_err(|e| ApiError::new(0, e.to_string()))?;
-    if matches!(&result, Err(e) if e.status == 401) {
+    if matches!(&result, Err(e) if e.refused) {
         token_refused(&handle, &sent);
     }
     result
@@ -919,7 +1059,7 @@ async fn on_v1<T: Send + 'static>(
     let result = tauri::async_runtime::spawn_blocking(move || f(&base, &token))
         .await
         .map_err(|e| ApiError::new(0, e.to_string()))?;
-    if matches!(&result, Err(e) if e.status == 401) {
+    if matches!(&result, Err(e) if e.refused) {
         token_refused(handle, &sent);
     }
     result
@@ -1038,7 +1178,7 @@ fn stream_open(handle: AppHandle, path: String) -> Result<u64, ApiError> {
         let end = match result {
             Ok(()) => Value::Null,
             Err(e) => {
-                if e.status == 401 {
+                if e.refused {
                     token_refused(&handle, &token);
                 }
                 serde_json::to_value(e).unwrap_or(Value::Null)
@@ -1179,7 +1319,7 @@ fn upload_paths(
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         let sent = match read_for_upload(&path) {
             Ok(bytes) => server::upload(&app_url, &token, chat, &name, &bytes).map_err(|e| {
-                if e.status == 401 {
+                if e.refused {
                     token_refused(handle, &token);
                 }
                 (None, e.detail)
@@ -1277,7 +1417,7 @@ fn send_to_library(
         let sent = match read_for_upload(&path) {
             Ok(bytes) => {
                 server::upload_to_library(&app_url, &token, dir, &name, &bytes).map_err(|e| {
-                    if e.status == 401 {
+                    if e.refused {
                         token_refused(handle, &token);
                     }
                     (None, e.detail)
@@ -1379,7 +1519,7 @@ async fn save_with_dialog(
         let size = match fetch(&app_url, &token, &dest) {
             Ok(size) => size,
             Err(e) => {
-                if e.status == 401 {
+                if e.refused {
                     token_refused(&h, &token);
                 }
                 return Err(e);
@@ -1468,7 +1608,7 @@ async fn attach_bytes(
     })
     .await
     .map_err(|e| ApiError::new(0, e.to_string()))?;
-    if matches!(&result, Err(e) if e.status == 401) {
+    if matches!(&result, Err(e) if e.refused) {
         token_refused(&handle, &sent);
     }
     result
@@ -1672,7 +1812,7 @@ fn carry_start(handle: AppHandle, from: carry::Place, to: carry::Place) -> Resul
             Ok(named) => carry_said(&h, id, "done", serde_json::json!({ "name": named })),
             Err(_) if stop.load(Ordering::SeqCst) => carry_said(&h, id, "cancelled", Value::Null),
             Err(e) => {
-                if e.status == 401 {
+                if e.refused {
                     // (The sign-in this transfer began with, whoever is signed in by now.)
                     if let Some((_, token)) = &ctx.door {
                         token_refused(&h, token);
@@ -1763,7 +1903,7 @@ async fn device_upload_dropped(
                 Ok(bytes) => {
                     server::upload_to_device(&app_url, &token, &device, &dir, &name, &bytes)
                         .map_err(|e| {
-                            if e.status == 401 {
+                            if e.refused {
                                 token_refused(&h, &token);
                             }
                             (None, e.detail)
@@ -1925,7 +2065,7 @@ async fn local_download(
         Ok(files::relative_to(&base, &dest))
     })
     .await;
-    if matches!(&result, Err(e) if e.status == 401) {
+    if matches!(&result, Err(e) if e.refused) {
         token_refused(&handle, &sent);
     }
     result
@@ -2088,7 +2228,7 @@ async fn viewer_bytes(
                     return Err(ApiError::new(401, "Not signed in."));
                 };
                 let got = server::request_bytes(&app_url, &token, &raw, media::WHOLE);
-                if matches!(&got, Err(e) if e.status == 401) {
+                if matches!(&got, Err(e) if e.refused) {
                     token_refused(&h, &token);
                 }
                 got
@@ -2103,7 +2243,7 @@ async fn viewer_bytes(
                     return Err(ApiError::new(401, "Not signed in."));
                 };
                 let got = server::request_bytes(&app_url, &token, &raw, media::WHOLE);
-                if matches!(&got, Err(e) if e.status == 401) {
+                if matches!(&got, Err(e) if e.refused) {
                     token_refused(&h, &token);
                 }
                 got
@@ -2181,7 +2321,7 @@ async fn python_prepare(handle: AppHandle) -> Result<PythonRunner, ApiError> {
     })
     .await
     .map_err(|e| ApiError::new(0, e.to_string()))?;
-    if matches!(&result, Err(e) if e.status == 401) {
+    if matches!(&result, Err(e) if e.refused) {
         token_refused(&handle, &sent);
     }
     result
@@ -2283,7 +2423,7 @@ async fn page_open(
     })
     .await
     .map_err(|e| ApiError::new(0, e.to_string()))?;
-    if matches!(&result, Err(e) if e.status == 401) {
+    if matches!(&result, Err(e) if e.refused) {
         token_refused(&handle, &door.1);
     }
     let said = result?;
@@ -2619,8 +2759,15 @@ fn hand_to_cli(handle: &AppHandle, base: &str, token: String) -> Result<(), Stri
 /// `hand_to_cli` once linking is claimed: the CLI takes the token, or it is given up.
 fn give_to_cli(handle: &AppHandle, base: &str, token: String) -> Result<(), String> {
     let app = handle.state::<App>();
+    // The server's CA file goes with it: the CLI trusts it for this login and keeps its path.
+    let ca = server::ca_of(base);
+    let mut args = vec!["login", "--token-stdin", "--server", base, "--json"];
+    if !ca.is_empty() {
+        args.push("--ca");
+        args.push(&ca);
+    }
     let spawned = Command::new(cli::binary())
-        .args(["login", "--token-stdin", "--server", base, "--json"])
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -3071,7 +3218,7 @@ fn watch_chats(handle: AppHandle) {
         let list = match server::request(&app_url, &token, "GET", "/chats?limit=50", None) {
             Ok(v) => v,
             Err(e) => {
-                if e.status == 401 {
+                if e.refused {
                     token_refused(&handle, &token);
                 }
                 continue;
@@ -3195,7 +3342,7 @@ fn notification_action(handle: &AppHandle, done: &ActionPerformed) {
                 ) {
                     // The token that was sent is that notification's account's: that one is
                     // forgotten, not the account in the window.
-                    Err(e) if e.status == 401 => token_refused(&h, &token),
+                    Err(e) if e.refused => token_refused(&h, &token),
                     Err(e) => log::write(&format!("a notification's action failed: {}", e.detail)),
                     Ok(_) => {}
                 }
@@ -3443,7 +3590,7 @@ fn watch_events(handle: AppHandle) {
             std::time::Duration::ZERO
         };
         match result {
-            Err(e) if e.status == 401 => {
+            Err(e) if e.refused => {
                 // This stream's own token: the account it was opened for, whoever is in the
                 // window by now.
                 token_refused(&handle, &token);
@@ -3561,6 +3708,8 @@ pub fn run() {
             recheck_server,
             probe_server,
             set_server,
+            choose_ca,
+            set_account_ca,
             switch_account,
             set_default_account,
             remove_account,
@@ -3675,6 +3824,12 @@ pub fn run() {
             });
             let mut loaded = settings::load(&config_dir);
             let stored_accounts = server::load_accounts(&config_dir);
+            // A server that was given a CA file is trusted with it from the first request on.
+            for a in &stored_accounts {
+                if let Err(why) = server::trust(&a.server, &a.ca) {
+                    log::write(&format!("a server's CA file is not used: {why}"));
+                }
+            }
             let default_id = resolve_default(&stored_accounts, loaded.default_account.as_deref());
             // Cold start opens on the default account/instance when saved accounts exist.
             let initial_account = default_id
@@ -4000,7 +4155,7 @@ mod tests {
             "https://ai.example".to_string(),
             "ada@example.org".to_string(),
         );
-        let at = |email: &str| cli::login_for(Some(&ada), "https://ai.example", Some(email));
+        let at = |email: &str| cli::login_for(Some(&ada), "https://ai.example", None, Some(email));
         // The same person signs in: the token is theirs to hand over, unless the link works.
         assert!(may_hand_over(&at("ada@example.org"), false));
         assert!(!may_hand_over(&at("ada@example.org"), true));
@@ -4008,8 +4163,12 @@ mod tests {
         assert!(!may_hand_over(&at("grace@example.org"), false));
         assert!(!may_hand_over(&at("grace@example.org"), true));
         // The CLI is logged in elsewhere: never.
-        let elsewhere =
-            cli::login_for(Some(&ada), "https://other.example", Some("ada@example.org"));
+        let elsewhere = cli::login_for(
+            Some(&ada),
+            "https://other.example",
+            None,
+            Some("ada@example.org"),
+        );
         assert!(!may_hand_over(&elsewhere, false));
         // No login at all: the token is what links this computer.
         assert!(may_hand_over(&cli::Login::Absent, false));
@@ -4022,12 +4181,12 @@ mod tests {
             "ada@example.org".to_string(),
         );
         let hers = account("ada@example.org", "https://AI.example/", "t");
-        let ours = agent_login(Some(&ada), Some(&hers), Some("https://ai.example"));
+        let ours = agent_login(Some(&ada), Some(&hers), Some("https://ai.example"), None);
         assert_eq!(ours, cli::Login::Same);
         assert_eq!(agent_other(Some(&ada), &ours), None);
         // Another person signed in to the same server: not linked, and the page is told whose.
         let graces = account("grace@example.org", "https://ai.example", "t");
-        let ours = agent_login(Some(&ada), Some(&graces), Some("https://ai.example"));
+        let ours = agent_login(Some(&ada), Some(&graces), Some("https://ai.example"), None);
         assert_ne!(ours, cli::Login::Same);
         assert_eq!(
             agent_other(Some(&ada), &ours),
@@ -4039,18 +4198,52 @@ mod tests {
         );
         // Another server.
         let far = account("ada@example.org", "https://other.example", "t");
-        let ours = agent_login(Some(&ada), Some(&far), Some("https://other.example"));
+        let ours = agent_login(Some(&ada), Some(&far), Some("https://other.example"), None);
         assert_eq!(
             agent_other(Some(&ada), &ours).map(|o| o.same_server),
             Some(false)
         );
         // Before anybody is signed in only the server is compared; with no server, nothing is.
         assert_eq!(
-            agent_login(Some(&ada), None, Some("https://ai.example")),
+            agent_login(Some(&ada), None, Some("https://ai.example"), None),
             cli::Login::Same
         );
-        assert_eq!(agent_login(Some(&ada), None, None), cli::Login::Absent);
-        assert_eq!(agent_login(None, Some(&hers), None), cli::Login::Absent);
+        assert_eq!(
+            agent_login(Some(&ada), None, None, None),
+            cli::Login::Absent
+        );
+        assert_eq!(
+            agent_login(None, Some(&hers), None, None),
+            cli::Login::Absent
+        );
+        // A CLI login from before the CLI kept the typed address is filed under what the server
+        // calls itself: still this server, where discovery said that name.
+        let old = (
+            "http://inner.example:8080".to_string(),
+            "ada@example.org".to_string(),
+        );
+        assert_eq!(
+            agent_login(Some(&old), Some(&hers), None, None),
+            cli::Login::OtherServer("http://inner.example:8080".into())
+        );
+        assert_eq!(
+            agent_login(
+                Some(&old),
+                Some(&hers),
+                None,
+                Some("http://inner.example:8080")
+            ),
+            cli::Login::Same
+        );
+        assert_ne!(
+            agent_login(
+                Some(&old),
+                Some(&graces),
+                None,
+                Some("http://inner.example:8080")
+            ),
+            cli::Login::Same
+        );
         assert_eq!(agent_other(None, &cli::Login::Absent), None);
     }
 

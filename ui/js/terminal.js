@@ -333,7 +333,7 @@ function control(frame) {
 
 function ended(end) {
   $("terminal-end").hidden = true
-  if (end.code === 4401 || end.status === 401) say(t("Sign in again: the server no longer accepts this app's sign-in."), true)
+  if (end.code === 4401 || (end.status === 401 && end.challenged)) say(t("Sign in again: the server no longer accepts this app's sign-in."), true)
   else if (end.status === 404) say(t("The terminal needs a newer LLeMbas server. Ask its administrator to update it."), true)
   // The socket went with no word from the server (the network, or the server restarting).
   else lost(end.error || "", false)

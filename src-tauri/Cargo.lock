@@ -2138,6 +2138,8 @@ name = "llembas-desktop"
 version = "1.0.0-beta.17"
 dependencies = [
  "libc",
+ "rustls",
+ "rustls-native-certs 0.8.5",
  "serde",
  "serde_json",
  "sha2",

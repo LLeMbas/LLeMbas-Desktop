@@ -31,6 +31,11 @@ sha2 = "0.10"
 ureq = { version = "2", default-features = false, features = ["tls", "native-certs", "json"] }
 # The terminal panel's socket (`terminal.rs`): a blocking WebSocket on the TLS ureq already brings.
 tungstenite = { version = "0.30", default-features = false, features = ["handshake", "rustls-tls-native-roots"] }
+# A server's own certificate authority, trusted beside the system's store for that server only
+# (`server.rs`): the TLS library ureq and tungstenite already build on, in their version and with
+# ureq's features, and the loader of the system's store tungstenite uses. No new crate is built.
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+rustls-native-certs = "0.8"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

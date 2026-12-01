@@ -177,11 +177,23 @@ pub enum Login {
 /// `login` (the CLI's, from `linked_instance`) against an account on `server`: `email` is whose
 /// it is, or None where nobody is known yet (before a sign-in), which compares the server
 /// alone. The server is compared by the one address rule; the email without regard to case.
-pub fn login_for(login: Option<&(String, String)>, server: &str, email: Option<&str>) -> Login {
+///
+/// `said`: the address that server gives of itself in discovery, where it is at hand. The app
+/// names a server by the address that was typed, and so does the CLI for a new login; a login
+/// the CLI made before that names it by the server's own word, which may differ (a proxy that
+/// does not hand on the scheme or the host). Such a login is this server's all the same.
+pub fn login_for(
+    login: Option<&(String, String)>,
+    server: &str,
+    said: Option<&str>,
+    email: Option<&str>,
+) -> Login {
     let Some((base, theirs)) = login else {
         return Login::Absent;
     };
-    if !settings::same_server(base, server) {
+    let here = settings::same_server(base, server)
+        || said.is_some_and(|said| settings::same_server(base, said));
+    if !here {
         return Login::OtherServer(base.clone());
     }
     let theirs = theirs.trim();
@@ -343,30 +355,78 @@ mod tests {
             "ada@example.org".to_string(),
         );
         assert_eq!(
-            login_for(None, "https://ai.example", Some("ada@example.org")),
+            login_for(None, "https://ai.example", None, Some("ada@example.org")),
             Login::Absent
         );
         assert_eq!(
-            login_for(Some(&ada), "https://AI.example/", Some("Ada@Example.org")),
+            login_for(
+                Some(&ada),
+                "https://AI.example/",
+                None,
+                Some("Ada@Example.org")
+            ),
             Login::Same
         );
         // The same server, another person: never "linked" for this account.
         assert_eq!(
-            login_for(Some(&ada), "https://ai.example", Some("grace@example.org")),
+            login_for(
+                Some(&ada),
+                "https://ai.example",
+                None,
+                Some("grace@example.org")
+            ),
             Login::OtherAccount("ada@example.org".into())
         );
         assert_eq!(
-            login_for(Some(&ada), "https://other.example", Some("ada@example.org")),
+            login_for(
+                Some(&ada),
+                "https://other.example",
+                None,
+                Some("ada@example.org")
+            ),
             Login::OtherServer("https://ai.example".into())
         );
         // Before a sign-in nobody is known: the server alone is compared.
         assert_eq!(
-            login_for(Some(&ada), "https://ai.example", None),
+            login_for(Some(&ada), "https://ai.example", None, None),
             Login::Same
         );
         assert_eq!(
-            login_for(Some(&ada), "https://other.example", None),
+            login_for(Some(&ada), "https://other.example", None, None),
             Login::OtherServer("https://ai.example".into())
+        );
+        // Filed under what the server calls itself (a login from before the CLI kept the typed
+        // address): this server, where discovery said so, and still by account.
+        let old = (
+            "http://inner.example".to_string(),
+            "ada@example.org".to_string(),
+        );
+        assert_eq!(
+            login_for(
+                Some(&old),
+                "https://ai.example",
+                Some("http://Inner.example/"),
+                None
+            ),
+            Login::Same
+        );
+        assert_eq!(
+            login_for(
+                Some(&old),
+                "https://ai.example",
+                Some("http://inner.example"),
+                Some("grace@example.org")
+            ),
+            Login::OtherAccount("ada@example.org".into())
+        );
+        assert_eq!(
+            login_for(
+                Some(&old),
+                "https://ai.example",
+                Some("https://ai.example"),
+                None
+            ),
+            Login::OtherServer("http://inner.example".into())
         );
         // A login written without its email cannot be told from this account's.
         let unnamed = ("https://ai.example".to_string(), String::new());
@@ -374,6 +434,7 @@ mod tests {
             login_for(
                 Some(&unnamed),
                 "https://ai.example",
+                None,
                 Some("grace@example.org")
             ),
             Login::Same

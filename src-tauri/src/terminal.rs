@@ -151,6 +151,9 @@ pub struct End {
     pub reason: String,
     pub status: Option<u16>,
     pub error: Option<String>,
+    /// The handshake's answer carried the server's own challenge (`server::own_challenge`):
+    /// with a 401, the token was refused.
+    pub challenged: bool,
 }
 
 impl End {
@@ -161,9 +164,10 @@ impl End {
         }
     }
 
-    /// The server refused the app's token: the page signs in again.
+    /// The server refused the app's token: its own close code, or a handshake answered 401
+    /// with the server's own challenge. A bare 401 (a proxy's, say) is not that.
     pub fn unauthorized(&self) -> bool {
-        self.code == Some(CLOSE_UNAUTHORIZED) || self.status == Some(401)
+        self.code == Some(CLOSE_UNAUTHORIZED) || (self.status == Some(401) && self.challenged)
     }
 }
 
@@ -270,16 +274,33 @@ fn connect(url: &str, token: &str) -> Result<Socket, End> {
     // The handshake may take its time; reads only poll once it is done.
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_nodelay(true);
+    // A server that was given a CA file of its own (`server::trust`) is met with that authority
+    // trusted beside the system's store, as its HTTP requests are; every other one as always.
+    let origin = format!(
+        "{}://{}",
+        if uri.scheme_str() == Some("wss") {
+            "https"
+        } else {
+            "http"
+        },
+        uri.authority().map(|a| a.as_str()).unwrap_or("")
+    );
+    let connector = crate::server::trusted(&origin).map(tungstenite::Connector::Rustls);
     let request = ClientRequestBuilder::new(uri)
         .with_header("Authorization", format!("Bearer {token}"))
         .with_header(
             "User-Agent",
             format!("llembas-desktop/{}", env!("CARGO_PKG_VERSION")),
         );
-    match tungstenite::client_tls(request, stream) {
+    match tungstenite::client_tls_with_config(request, stream, None, connector) {
         Ok((ws, _)) => Ok(ws),
         Err(HandshakeError::Failure(WsError::Http(res))) => Err(End {
             status: Some(res.status().as_u16()),
+            challenged: res
+                .headers()
+                .get("www-authenticate")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(crate::server::own_challenge),
             ..End::default()
         }),
         Err(HandshakeError::Failure(e)) => Err(End::failed(format!("Could not connect: {e}"))),
@@ -485,6 +506,13 @@ mod tests {
         };
         assert!(refused.unauthorized());
         assert!(End {
+            status: Some(401),
+            challenged: true,
+            ..End::default()
+        }
+        .unauthorized());
+        // A 401 without the server's own challenge is somebody else's answer.
+        assert!(!End {
             status: Some(401),
             ..End::default()
         }

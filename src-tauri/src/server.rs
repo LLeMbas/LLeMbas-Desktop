@@ -21,17 +21,29 @@
 //!   JSON back; they never hold the token, so no page -- and nothing a page shows -- can send it
 //!   anywhere. A request can only reach the server's `/api/v2`: the path is checked here.
 //!
+//! - **A server's own certificate authority.** A server whose certificate the system's store
+//!   does not know can be given a CA file (PEM): its certificates are trusted *in addition* to
+//!   the system's, for requests to that server and to no other. Verification is never switched
+//!   off. The file's path is kept with the account; its contents are read when it is chosen and
+//!   at start, and are never stored.
+//!
 //! The agent's own link is a different token, the CLI's, which this app never keeps or reads
 //! back: a token that may accept work as a device is not one the chat window needs.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::settings;
 
 /// The link protocol the bundled CLI speaks (harness spec `acp.md`, *Versions*): what the
 /// agent on this computer needs of the server, and nothing the app's own requests use.
@@ -66,27 +78,224 @@ pub struct Discovery {
     /// server lists no link protocol the bundled CLI speaks. The sentence says which side to
     /// update. None: it can.
     pub agent_refused: Option<String>,
+    /// The address the server gave of itself (`base_url`), by the one address rule. Advisory:
+    /// never stored, never asked anything -- the server is the address that was typed. Kept
+    /// only because a CLI login made before the CLI stored the typed address names the server
+    /// by this one.
+    #[serde(skip)]
+    pub said_base: Option<String>,
 }
 
 /// Every request is made by one of these. The token goes to the server it was given by and
 /// nowhere else: on a redirect the `Authorization` header is never sent on, to the same host or
 /// to another (said here rather than left to the library's default, which is the same).
-fn agent(read: Duration) -> ureq::Agent {
-    ureq::AgentBuilder::new()
+///
+/// `at` is where the request goes: a server that was given a CA file of its own is asked with
+/// that authority trusted beside the system's store (`trusted`), every other one with the
+/// system's store alone.
+fn agent(at: &str, read: Duration) -> ureq::Agent {
+    let builder = ureq::AgentBuilder::new()
         .redirect_auth_headers(ureq::RedirectAuthHeaders::Never)
         .timeout_connect(Duration::from_secs(10))
         .timeout_read(read)
         .timeout_write(Duration::from_secs(30))
-        .user_agent(&format!("llembas-desktop/{}", env!("CARGO_PKG_VERSION")))
-        .build()
+        .user_agent(&format!("llembas-desktop/{}", env!("CARGO_PKG_VERSION")));
+    match trusted(at) {
+        Some(tls) => builder.tls_config(tls).build(),
+        None => builder.build(),
+    }
+}
+
+// --- A server's own certificate authority -------------------------------------------------------
+
+/// The most of a CA file that is read: a file of certificates is a few kilobytes.
+const CA_MAX: u64 = 1024 * 1024;
+
+/// A server's CA file as it is used: where it is, and the TLS settings made from it.
+struct Trust {
+    path: String,
+    tls: Arc<rustls::ClientConfig>,
+}
+
+/// The servers that were given a CA file, by their address (the one address rule).
+fn trust_store() -> &'static Mutex<HashMap<String, Trust>> {
+    static STORE: OnceLock<Mutex<HashMap<String, Trust>>> = OnceLock::new();
+    STORE.get_or_init(Mutex::default)
+}
+
+/// The certificates in the PEM file at `path`, or why it cannot be used, in words: missing or
+/// unreadable, too large to be one, not PEM, or PEM with no certificate in it.
+pub fn read_ca(path: &str) -> Result<Vec<CertificateDer<'static>>, String> {
+    let path = path.trim();
+    let size = fs::metadata(path)
+        .map_err(|e| format!("The CA file {path} cannot be read: {e}"))?
+        .len();
+    if size > CA_MAX {
+        return Err(format!(
+            "{path} is too large to be a CA file: a PEM file of certificates is a few kilobytes."
+        ));
+    }
+    let bytes = fs::read(path).map_err(|e| format!("The CA file {path} cannot be read: {e}"))?;
+    ca_certificates(&bytes).map_err(|why| format!("{path} is not a CA file: {why}"))
+}
+
+/// The certificates in a PEM text, or why there are none to use.
+fn ca_certificates(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, String> {
+    let certs = CertificateDer::pem_slice_iter(pem)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("it is not valid PEM ({e})"))?;
+    if certs.is_empty() {
+        return Err(
+            "it holds no certificate (a PEM file has a -----BEGIN CERTIFICATE----- block)".into(),
+        );
+    }
+    Ok(certs)
+}
+
+/// TLS settings that trust the system's store and `extra` beside it. Everything else is as
+/// the HTTP library's own settings are: the same provider, TLS 1.2 and 1.3, every certificate
+/// verified.
+fn tls_with(extra: Vec<CertificateDer<'static>>) -> Result<Arc<rustls::ClientConfig>, String> {
+    let mut roots = rustls::RootCertStore::empty();
+    let system = rustls_native_certs::load_native_certs();
+    let _ = roots.add_parsable_certificates(system.certs);
+    for cert in extra {
+        roots
+            .add(cert)
+            .map_err(|e| format!("a certificate in it cannot be used as an authority ({e})"))?;
+    }
+    let config = rustls::ClientConfig::builder_with_provider(
+        rustls::crypto::ring::default_provider().into(),
+    )
+    .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])
+    .map_err(|e| format!("TLS could not be set up ({e})"))?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
+/// Trust the CA file at `ca` for the server at `base`, beside the system's store; an empty
+/// `ca` takes that trust away again. A file that cannot be used is said in words, and nothing
+/// changes then.
+pub fn trust(base: &str, ca: &str) -> Result<(), String> {
+    let key = settings::base_of(base);
+    let ca = ca.trim();
+    if ca.is_empty() {
+        trust_store().lock().unwrap().remove(&key);
+        return Ok(());
+    }
+    let tls = tls_with(read_ca(ca)?).map_err(|why| format!("{ca} is not a CA file: {why}"))?;
+    trust_store().lock().unwrap().insert(
+        key,
+        Trust {
+            path: ca.to_string(),
+            tls,
+        },
+    );
+    Ok(())
+}
+
+/// The TLS settings for a request to `url`, where its server was given a CA file.
+pub fn trusted(url: &str) -> Option<Arc<rustls::ClientConfig>> {
+    let key = settings::base_of(url);
+    let store = trust_store().lock().unwrap();
+    store.get(&key).map(|t| t.tls.clone())
+}
+
+/// The CA file the server at `base` was given: its path, or nothing.
+pub fn ca_of(base: &str) -> String {
+    let key = settings::base_of(base);
+    let store = trust_store().lock().unwrap();
+    store.get(&key).map(|t| t.path.clone()).unwrap_or_default()
+}
+
+/// Whether a request failed because the server's certificate is not trusted: the one failure
+/// a person can do something about (install the authority, or give its CA file).
+fn untrusted(t: &ureq::Transport) -> bool {
+    let mut source = std::error::Error::source(t);
+    while let Some(e) = source {
+        let tls = match e.downcast_ref::<std::io::Error>() {
+            Some(io) => io
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<rustls::Error>()),
+            None => e.downcast_ref::<rustls::Error>(),
+        };
+        if let Some(tls) = tls {
+            return matches!(tls, rustls::Error::InvalidCertificate(_));
+        }
+        source = e.source();
+    }
+    false
+}
+
+// --- Versions -----------------------------------------------------------------------------------
+
+/// A version (`1.0.0`, `1.0.0-beta.17`) as numbers that sort as versions do: a pre-release is
+/// below its release, `beta.10` above `beta.9`. None for anything else.
+fn version_key(version: &str) -> Option<(u64, u64, u64, u8, u64)> {
+    let version = version.trim().trim_start_matches('v');
+    let version = version.split('+').next().unwrap_or(version);
+    let (core, pre) = match version.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (version, None),
+    };
+    let mut parts = core.split('.');
+    let mut number = || parts.next()?.parse::<u64>().ok();
+    let (x, y, z) = (number()?, number()?, number()?);
+    if parts.next().is_some() {
+        return None;
+    }
+    let (rank, n) = match pre {
+        None => (3, 0),
+        Some(pre) => {
+            let (kind, n) = pre.split_once('.').unwrap_or((pre, "0"));
+            let rank = match kind {
+                "alpha" => 0,
+                "rc" => 2,
+                _ => 1,
+            };
+            (rank, n.parse::<u64>().ok()?)
+        }
+    };
+    Some((x, y, z, rank, n))
+}
+
+/// Whether version `ours` is lower than `least`. Never where either is not a version: a
+/// number this app cannot read does not lock anybody out.
+pub fn older_than(ours: &str, least: &str) -> bool {
+    match (version_key(ours), version_key(least)) {
+        (Some(ours), Some(least)) => ours < least,
+        _ => false,
+    }
+}
+
+/// The server's word that this app is too old for it (`min_clients.desktop` in discovery),
+/// with both versions; None where it says nothing of the kind.
+fn client_too_old(body: &Value, base: &str, ours: &str) -> Option<String> {
+    let least = body.get("min_clients")?.get("desktop")?.as_str()?;
+    older_than(ours, least).then(|| {
+        format!(
+            "{base} needs LLeMbas Desktop {} or later, and this is LLeMbas Desktop {ours}. Update LLeMbas Desktop.",
+            least.trim()
+        )
+    })
 }
 
 /// An error a page can show and act on: the HTTP status (0: the server was not reached) and the
 /// server's own sentence (`detail`), or ours.
+///
+/// `refused` says that the server itself refused the token that was sent: a 401 that carries
+/// the server's own challenge (`WWW-Authenticate: Bearer realm="lembas"`). A 401 alone does not
+/// say that -- the `/v1` routes hand on what a provider behind the server answered, and a
+/// provider that rejects the *instance's* key answers 401 too. Only a refusal of the token
+/// forgets a sign-in (`token_refused`); any other 401 is an error like the rest, shown in the
+/// server's sentence.
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct ApiError {
     pub status: u16,
     pub detail: String,
+    #[serde(skip)]
+    pub refused: bool,
 }
 
 impl ApiError {
@@ -94,14 +303,37 @@ impl ApiError {
         ApiError {
             status,
             detail: detail.into(),
+            refused: false,
         }
     }
+}
+
+/// Whether a `WWW-Authenticate` value is the server's own challenge: the scheme `Bearer` and
+/// the realm `lembas`.
+pub fn own_challenge(value: &str) -> bool {
+    let Some((scheme, params)) = value.trim().split_once(char::is_whitespace) else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case("bearer")
+        && params.split(',').any(|param| {
+            param.split_once('=').is_some_and(|(key, said)| {
+                key.trim().eq_ignore_ascii_case("realm")
+                    && said.trim().trim_matches('"') == "lembas"
+            })
+        })
+}
+
+/// Whether an answer with `status` and that `WWW-Authenticate` header (if any) is the server
+/// refusing the token it was sent.
+pub fn token_was_refused(status: u16, challenge: Option<&str>) -> bool {
+    status == 401 && challenge.is_some_and(own_challenge)
 }
 
 impl From<ureq::Error> for ApiError {
     fn from(e: ureq::Error) -> Self {
         match e {
             ureq::Error::Status(code, res) => {
+                let refused = token_was_refused(code, res.header("www-authenticate"));
                 let text = res.into_string().unwrap_or_default();
                 let detail = serde_json::from_str::<Value>(&text)
                     .ok()
@@ -111,7 +343,10 @@ impl From<ureq::Error> for ApiError {
                         other => other.to_string(),
                     })
                     .unwrap_or_else(|| format!("The server answered {code}."));
-                ApiError::new(code, detail)
+                ApiError {
+                    refused,
+                    ..ApiError::new(code, detail)
+                }
             }
             ureq::Error::Transport(t) => {
                 ApiError::new(0, format!("Could not reach the server: {t}"))
@@ -123,12 +358,16 @@ impl From<ureq::Error> for ApiError {
 /// Ask `base` who it is, and refuse what this app cannot talk to.
 pub fn discover(base: &str) -> Result<Discovery, String> {
     let url = format!("{base}/.well-known/lembas.json");
-    let res = agent(Duration::from_secs(15))
+    let res = agent(base, Duration::from_secs(15))
         .get(&url)
         .call()
         .map_err(|e| match e {
             ureq::Error::Status(404, _) => format!("{base} answers, but is not a LLeMbas server."),
             ureq::Error::Status(code, _) => format!("{base} answered {code}."),
+            // The one failure with a remedy of the person's own: it names the setting.
+            ureq::Error::Transport(t) if untrusted(&t) => format!(
+                "The certificate of {base} is not trusted on this computer. If the server has a certificate authority of its own, choose its CA file (a PEM file) under Advanced and connect again."
+            ),
             ureq::Error::Transport(t) => format!("Could not reach {base}: {t}"),
         })?;
     let body: Value = res
@@ -180,6 +419,10 @@ pub fn check(body: &Value, base: &str) -> Result<Discovery, String> {
             .into_iter()
             .collect(),
     };
+    // The server's own word that this app is too old for it comes before every other number.
+    if let Some(why) = client_too_old(body, base, env!("CARGO_PKG_VERSION")) {
+        return Err(why);
+    }
     let app_api = body.get("app_api").and_then(Value::as_i64).unwrap_or(0);
     let runs = if version.is_empty() {
         "an older LLeMbas".to_string()
@@ -230,6 +473,11 @@ pub fn check(body: &Value, base: &str) -> Result<Discovery, String> {
             .and_then(Value::as_bool)
             .unwrap_or(false),
         agent_refused: link_refusal(&protocols, base, &runs),
+        said_base: body
+            .get("base_url")
+            .and_then(Value::as_str)
+            .map(settings::base_of)
+            .filter(|said| !said.is_empty()),
     })
 }
 
@@ -246,6 +494,10 @@ pub struct Account {
     pub name: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub instance_name: String,
+    /// The CA file the server was given (`trust`): its path, never its contents. Empty: the
+    /// system's store alone.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub ca: String,
 }
 
 impl Account {
@@ -438,7 +690,7 @@ pub fn start_link(d: &Discovery, host: &str) -> Result<Code, String> {
 }
 
 fn start_code(d: &Discovery, form: Value) -> Result<Code, String> {
-    let res = agent(Duration::from_secs(15))
+    let res = agent(&d.device_code, Duration::from_secs(15))
         .post(&d.device_code)
         .set("accept", "application/json")
         .send_json(form)
@@ -507,6 +759,8 @@ fn granted(v: &Value, server: &str) -> Option<Granted> {
             email: field("email"),
             name: field("name"),
             instance_name: String::new(),
+            // (The server's CA file is the app's to add, once the sign-in is kept.)
+            ca: String::new(),
         },
         agent_token: v
             .get("agent_token")
@@ -524,7 +778,7 @@ pub fn await_sign_in(
 ) -> Result<Granted, String> {
     let deadline = Instant::now() + Duration::from_secs(code.expires_in.max(1));
     let mut interval = Duration::from_secs(code.interval);
-    let http = agent(Duration::from_secs(15));
+    let http = agent(&d.device_token, Duration::from_secs(15));
     while Instant::now() < deadline {
         let until = Instant::now() + interval;
         while Instant::now() < until {
@@ -567,7 +821,7 @@ pub fn await_sign_in(
 /// Give a token up on the server (the app's: gone from the account's apps then; the agent's:
 /// one the CLI did not take). Best effort: the app forgets it either way.
 pub fn sign_out(base: &str, token: &str) {
-    let _ = agent(Duration::from_secs(10))
+    let _ = agent(base, Duration::from_secs(10))
         .delete(&format!("{base}/api/v1/token"))
         .set("authorization", &format!("Bearer {token}"))
         .call();
@@ -607,7 +861,7 @@ pub fn request(
     if !["GET", "POST", "PATCH", "PUT", "DELETE"].contains(&method.as_str()) {
         return Err(ApiError::new(400, format!("No such method: {method}")));
     }
-    let req = agent(Duration::from_secs(60))
+    let req = agent(app, Duration::from_secs(60))
         .request(&method, &format!("{app}{path}"))
         .set("authorization", &format!("Bearer {token}"))
         .set("accept", "application/json");
@@ -637,7 +891,7 @@ pub const TEXT_LIMIT: u64 = 1024 * 1024 + 4096;
 /// is no longer the chat's to show, 413 when it is too large, 415 when it is not text.
 pub fn request_text(app: &str, token: &str, path: &str) -> Result<String, ApiError> {
     let path = checked_path(path)?;
-    let res = agent(Duration::from_secs(60))
+    let res = agent(app, Duration::from_secs(60))
         .get(&format!("{app}{path}"))
         .set("authorization", &format!("Bearer {token}"))
         .set("accept", "text/plain")
@@ -655,7 +909,7 @@ pub fn request_text(app: &str, token: &str, path: &str) -> Result<String, ApiErr
 /// keeps it. Not read past `limit`: an answer longer than that is refused, not cut.
 pub fn request_bytes(app: &str, token: &str, path: &str, limit: u64) -> Result<Vec<u8>, ApiError> {
     let path = checked_path(path)?;
-    let res = agent(Duration::from_secs(120))
+    let res = agent(app, Duration::from_secs(120))
         .get(&format!("{app}{path}"))
         .set("authorization", &format!("Bearer {token}"))
         .call()?;
@@ -707,7 +961,7 @@ pub fn request_image(app: &str, token: &str, path: &str) -> Result<String, ApiEr
     let Some(path) = image_path(path) else {
         return Err(ApiError::new(400, format!("Not a picture's path: {path}")));
     };
-    let res = agent(Duration::from_secs(30))
+    let res = agent(app, Duration::from_secs(30))
         .get(&format!("{app}{path}"))
         .set("authorization", &format!("Bearer {token}"))
         .call()?;
@@ -942,7 +1196,7 @@ pub fn open_raw(
     token: &str,
     raw: &str,
 ) -> Result<(Box<dyn Read + Send + Sync + 'static>, Option<u64>), ApiError> {
-    let res = agent(Duration::from_secs(120))
+    let res = agent(app, Duration::from_secs(120))
         .get(&format!("{app}{}", checked_path(raw)?))
         .set("authorization", &format!("Bearer {token}"))
         .call()?;
@@ -1180,7 +1434,7 @@ pub fn download(
 
 /// `raw` (from `raw_path` or `raw_node`), written to `dest` as it arrives.
 pub fn download_raw(app: &str, token: &str, raw: &str, dest: &Dest) -> Result<u64, ApiError> {
-    let res = agent(Duration::from_secs(120))
+    let res = agent(app, Duration::from_secs(120))
         .get(&format!("{app}{}", checked_path(raw)?))
         .set("authorization", &format!("Bearer {token}"))
         .call()?;
@@ -1195,7 +1449,7 @@ pub fn download_zip(
     paths: &[String],
     dest: &Dest,
 ) -> Result<u64, ApiError> {
-    let res = agent(Duration::from_secs(300))
+    let res = agent(app, Duration::from_secs(300))
         .post(&format!("{app}/files/zip"))
         .set("authorization", &format!("Bearer {token}"))
         .send_json(serde_json::json!({ "paths": paths }))?;
@@ -1222,7 +1476,7 @@ pub fn raw_part(
     range: Option<&str>,
     limit: u64,
 ) -> Result<Part, ApiError> {
-    let mut req = agent(Duration::from_secs(60))
+    let mut req = agent(app, Duration::from_secs(60))
         .get(&format!("{app}{}", checked_path(raw)?))
         .set("authorization", &format!("Bearer {token}"));
     if let Some(range) = range {
@@ -1430,7 +1684,7 @@ pub fn transcribe(
         .unwrap_or(0);
     let boundary = format!("llembas-desktop-{nanos:x}");
     let fields: Vec<(&str, &str)> = for_.field().into_iter().collect();
-    let res = agent(Duration::from_secs(300))
+    let res = agent(base, Duration::from_secs(300))
         .post(&format!("{base}/v1/audio/transcriptions"))
         .set("authorization", &format!("Bearer {token}"))
         .set("accept", "application/json")
@@ -1511,7 +1765,7 @@ pub fn speak(base: &str, token: &str, text: &str, for_: &MediaFor) -> Result<Spo
     if text.is_empty() {
         return Err(ApiError::new(400, "There is nothing to read aloud."));
     }
-    let res = agent(Duration::from_secs(300))
+    let res = agent(base, Duration::from_secs(300))
         .post(&format!("{base}/v1/audio/speech"))
         .set("authorization", &format!("Bearer {token}"))
         .send_json(speech_body(text, for_))?;
@@ -1552,7 +1806,7 @@ pub fn draw(base: &str, token: &str, prompt: &str, size: &str) -> Result<Vec<Str
     if SIZES.contains(&size) {
         body["size"] = Value::String(size.to_string());
     }
-    let res = agent(Duration::from_secs(900))
+    let res = agent(base, Duration::from_secs(900))
         .post(&format!("{base}/v1/images/generations"))
         .set("authorization", &format!("Bearer {token}"))
         .set("accept", "application/json")
@@ -1578,7 +1832,7 @@ pub fn draw(base: &str, token: &str, prompt: &str, size: &str) -> Result<Vec<Str
     }
     ids.iter()
         .map(|id| {
-            let res = agent(Duration::from_secs(60))
+            let res = agent(base, Duration::from_secs(60))
                 .get(&format!("{base}/v1/files/{id}/content"))
                 .set("authorization", &format!("Bearer {token}"))
                 .call()?;
@@ -1618,7 +1872,7 @@ fn send_file_until(
         .unwrap_or(0);
     let boundary = format!("llembas-desktop-{nanos:x}");
     let body = multipart(&boundary, field, name, bytes);
-    let req = agent(Duration::from_secs(300))
+    let req = agent(app, Duration::from_secs(300))
         .post(&format!("{app}{path}"))
         .set("authorization", &format!("Bearer {token}"))
         .set("accept", "application/json")
@@ -1689,7 +1943,7 @@ pub fn stream(
     mut frame: impl FnMut(&str, &str) -> bool,
 ) -> Result<(), ApiError> {
     let path = checked_path(path)?;
-    let res = agent(Duration::from_secs(90))
+    let res = agent(app, Duration::from_secs(90))
         .get(&format!("{app}{path}"))
         .set("authorization", &format!("Bearer {token}"))
         .set("accept", "text/event-stream")
@@ -1902,6 +2156,160 @@ mod tests {
         assert!(check(&none, "https://ai.example").is_err());
         let not_ours = json!({"service": "other"});
         assert!(check(&not_ours, "https://ai.example").is_err());
+    }
+
+    #[test]
+    fn versions_compare_as_numbers_and_a_pre_release_is_below_its_release() {
+        assert!(older_than("1.0.0-beta.9", "1.0.0-beta.10"));
+        assert!(!older_than("1.0.0-beta.10", "1.0.0-beta.9"));
+        assert!(older_than("1.0.0-beta.17", "1.0.0"));
+        assert!(!older_than("1.0.0", "1.0.0-beta.99"));
+        assert!(older_than("1.0.0", "1.0.1"));
+        assert!(older_than("1.9.0", "1.10.0"));
+        assert!(older_than("1.99.99", "2.0.0-beta.1"));
+        assert!(!older_than("1.0.0-beta.17", "1.0.0-beta.17"));
+        assert!(!older_than("2.0.0", "1.99.0"));
+        // The kinds of pre-release in their order, and a leading `v`.
+        assert!(older_than("1.0.0-alpha.9", "1.0.0-beta.1"));
+        assert!(older_than("1.0.0-beta.9", "1.0.0-rc.1"));
+        assert!(older_than("v1.0.0-rc.2", "v1.0.0"));
+        // What is not a version locks nobody out.
+        for odd in ["", "latest", "1.0", "1.0.0.0", "1.x.0", "1.0.0-beta.x"] {
+            assert!(!older_than("1.0.0", odd), "{odd}");
+            assert!(!older_than(odd, "9.0.0"), "{odd}");
+        }
+    }
+
+    #[test]
+    fn a_server_that_needs_a_newer_app_says_so_with_both_versions() {
+        let ours = env!("CARGO_PKG_VERSION");
+        let mut needs = two_oh();
+        needs["min_clients"] = json!({"desktop": "99.0.0", "android": "1.0.0"});
+        let why = check(&needs, "https://ai.example").unwrap_err();
+        assert!(why.contains("99.0.0"), "{why}");
+        assert!(why.contains(ours), "{why}");
+        assert!(why.contains("Update LLeMbas Desktop"), "{why}");
+        assert!(!why.contains("pdate the server"), "{why}");
+        // This very version, or a lower one, is enough.
+        for least in [ours, "0.7.2", "1.0.0-beta.1"] {
+            let mut fine = two_oh();
+            fine["min_clients"] = json!({ "desktop": least });
+            assert!(check(&fine, "https://ai.example").is_ok(), "{least}");
+        }
+        // Not there, without this product, or not in a shape this app knows: nothing is said.
+        for odd in [
+            json!({}),
+            json!({"android": "99.0.0"}),
+            json!({"desktop": 99}),
+            json!({"desktop": "soon"}),
+            json!("99.0.0"),
+            json!(null),
+        ] {
+            let mut fine = two_oh();
+            fine["min_clients"] = odd.clone();
+            assert!(check(&fine, "https://ai.example").is_ok(), "{odd}");
+        }
+        // Fields this app does not know are passed over.
+        let mut more = two_oh();
+        more["something_new"] = json!({"a": [1, 2, 3]});
+        assert!(check(&more, "https://ai.example").is_ok());
+    }
+
+    #[test]
+    fn the_address_the_server_gives_of_itself_is_kept_only_as_advice() {
+        let mut said = two_oh();
+        said["base_url"] = json!("http://Inner.example:8080/");
+        let d = check(&said, "https://ai.example").unwrap();
+        // The server is the address that was typed...
+        assert_eq!(d.base, "https://ai.example");
+        // ...and what it calls itself is by the one address rule, beside it.
+        assert_eq!(d.said_base.as_deref(), Some("http://inner.example:8080"));
+        assert_eq!(
+            check(&two_oh(), "https://ai.example").unwrap().said_base,
+            None
+        );
+    }
+
+    const A_CERTIFICATE: &str = "-----BEGIN CERTIFICATE-----\nAAEC\n-----END CERTIFICATE-----\n";
+
+    #[test]
+    fn a_ca_file_is_pem_with_a_certificate_in_it_or_it_is_said_why_not() {
+        let one = ca_certificates(A_CERTIFICATE.as_bytes()).unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].as_ref(), [0u8, 1, 2].as_slice());
+        let two = format!("{A_CERTIFICATE}some words between\n{A_CERTIFICATE}");
+        assert_eq!(ca_certificates(two.as_bytes()).unwrap().len(), 2);
+        // Not PEM at all, or PEM of something else: no certificate.
+        for not in [
+            "",
+            "hello",
+            "-----BEGIN PRIVATE KEY-----\nAAEC\n-----END PRIVATE KEY-----\n",
+        ] {
+            let why = ca_certificates(not.as_bytes()).unwrap_err();
+            assert!(why.contains("no certificate"), "{why}");
+        }
+        // Broken PEM.
+        let cut = "-----BEGIN CERTIFICATE-----\nAAEC\n";
+        assert!(ca_certificates(cut.as_bytes())
+            .unwrap_err()
+            .contains("not valid PEM"));
+    }
+
+    #[test]
+    fn a_ca_file_that_cannot_be_used_is_said_in_words_and_changes_nothing() {
+        let d = std::env::temp_dir().join(format!("llembas-ca-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let server = "https://ca-test.example";
+        // Missing.
+        let missing = d.join("none.pem");
+        let why = trust(server, &missing.to_string_lossy()).unwrap_err();
+        assert!(why.contains("cannot be read"), "{why}");
+        // Not PEM.
+        let text = d.join("notes.txt");
+        fs::write(&text, "not a certificate").unwrap();
+        let why = trust(server, &text.to_string_lossy()).unwrap_err();
+        assert!(why.contains("is not a CA file"), "{why}");
+        // PEM, but what is in it is no certificate an authority could be.
+        let junk = d.join("junk.pem");
+        fs::write(&junk, A_CERTIFICATE).unwrap();
+        let why = trust(server, &junk.to_string_lossy()).unwrap_err();
+        assert!(why.contains("is not a CA file"), "{why}");
+        // None of them was taken: the server is asked with the system's store alone.
+        assert!(trusted("https://ca-test.example/api/v2/me").is_none());
+        assert_eq!(ca_of(server), "");
+        // Taking a trust away that was never there is nothing.
+        assert!(trust(server, "  ").is_ok());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn only_the_servers_own_challenge_makes_a_401_a_refused_token() {
+        // As the server sends it when it refuses a token.
+        assert!(token_was_refused(401, Some(r#"Bearer realm="lembas""#)));
+        assert!(token_was_refused(
+            401,
+            Some(r#"bearer  Realm = "lembas", error="invalid_token""#)
+        ));
+        assert!(token_was_refused(401, Some("Bearer realm=lembas")));
+        // A 401 handed on from a provider behind the server: no challenge, or somebody else's.
+        assert!(!token_was_refused(401, None));
+        assert!(!token_was_refused(401, Some("")));
+        assert!(!token_was_refused(401, Some("Bearer")));
+        assert!(!token_was_refused(
+            401,
+            Some(r#"Bearer realm="OpenAI API""#)
+        ));
+        assert!(!token_was_refused(401, Some(r#"Basic realm="lembas""#)));
+        assert!(!token_was_refused(
+            401,
+            Some(r#"Bearer error="invalid_token""#)
+        ));
+        // The challenge on anything but a 401 is not a refusal of the token.
+        assert!(!token_was_refused(403, Some(r#"Bearer realm="lembas""#)));
+        assert!(!token_was_refused(200, Some(r#"Bearer realm="lembas""#)));
+        // An error made here is never one: "Not signed in." forgets nobody.
+        assert!(!ApiError::new(401, "Not signed in.").refused);
     }
 
     /// A body that breaks off after its first bytes.
@@ -2260,6 +2668,7 @@ mod tests {
             email: "a@example.org".into(),
             name: "A".into(),
             instance_name: String::new(),
+            ca: String::new(),
         };
         save_account(&dir, &a).unwrap();
         assert_eq!(load_account(&dir, "https://ai.example"), Some(a.clone()));
@@ -2291,6 +2700,7 @@ mod tests {
             email: "alice@example.org".into(),
             name: "Alice".into(),
             instance_name: "Home".into(),
+            ca: String::new(),
         };
         let a2 = Account {
             server: "https://work.example".into(),
@@ -2298,6 +2708,7 @@ mod tests {
             email: "bob@example.com".into(),
             name: "Bob".into(),
             instance_name: "Work".into(),
+            ca: String::new(),
         };
         let a3 = Account {
             server: "https://home.example".into(),
@@ -2305,6 +2716,7 @@ mod tests {
             email: "carol@example.org".into(),
             name: "Carol".into(),
             instance_name: "Home".into(),
+            ca: String::new(),
         };
         // Transparent migration from single legacy account.json.
         save_account(&dir, &a1).unwrap();
