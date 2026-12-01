@@ -6,7 +6,7 @@
 import { $, h, clear, icon, ICONS } from "./dom.js"
 import { invoke, listen, get, openLink } from "./bridge.js"
 import { agentBlock, onAgentChange, link } from "./agent.js"
-import { accountList, openAddAccount, switchAccount } from "./accounts.js"
+import { accountList, caRow, openAddAccount, switchAccount } from "./accounts.js"
 import { localTheme, chooseTheme, accountTheme, accountThemes, chosenLanguage, chooseLanguage, accountLanguage } from "./look.js"
 import { why } from "./bridge.js"
 import { mayLeave } from "./viewer.js"
@@ -14,6 +14,7 @@ import { workspaceMayLeave } from "./workspace.js"
 
 let folderError = ""
 let current = () => null
+const caProblems = new Map() // an account's id -> why the CA file just chosen for it cannot be used
 
 const SECTIONS = [
   ["account", ICONS.user, () => t("Account")],
@@ -105,6 +106,23 @@ export function renderSettings(s) {
             onclick: () => invoke("remove_account", { id: a.id }).catch(() => {}),
           }),
     )
+    // The server's CA file, for one with a certificate authority of its own: chosen here, read
+    // by Rust before it is kept, and kept with every account of that server.
+    const ca = h(
+      "div",
+      { class: "ca" },
+      h("p", { class: "set__hint", text: t("CA file") }),
+      caRow(
+        a.ca || "",
+        async (path, problem) => {
+          caProblems.delete(a.id)
+          if (path === null) caProblems.set(a.id, problem || "")
+          else await invoke("set_account_ca", { id: a.id, ca: path }).catch((err) => caProblems.set(a.id, why(err)))
+          renderSettings(current())
+        },
+        caProblems.get(a.id) || "",
+      ),
+    )
     return h(
       "div",
       { class: "acc__row", dataset: { account: a.id, active: String(!!a.active), default: String(!!a.default) } },
@@ -113,6 +131,7 @@ export function renderSettings(s) {
         { class: "set__words" },
         h("p", { class: "set__label acc__meta" }, h("bdi", { text: label }), badges),
         h("p", { class: "set__hint", text: sub }),
+        ca,
       ),
       controls,
     )
@@ -141,16 +160,22 @@ export function renderSettings(s) {
   )
 
   // The agent: what it says, and the one thing to do about it; then start or stop, link again.
-  const linkedElsewhere = !s.linked && s.agent_linked_server && s.agent_linked_server !== s.server
+  // The CLI holds one login. Where it is not this account's -- another server's, or another
+  // person's on this one -- the agent is left as it is and this says whose it is; linking this
+  // account instead is the button below, asked for by itself.
+  const other = s.agent_other || (!s.linked && s.agent_linked_server && s.agent_linked_server !== s.server ? { server: s.agent_linked_server, email: "", same_server: false } : null)
   box.append(
     section(
       "agent",
       t("Agent"),
       h("p", { class: "set__intro", text: t("The agent lets agent chats on your server work in this computer's projects. It is the LLeMbas CLI, built in, running in the background while the app runs.") }),
-      linkedElsewhere
+      other
         ? h("p", {
             class: "set__hint",
-            text: t("This computer's agent is currently linked to %(server)s. Linking here replaces that link.", { server: s.agent_linked_server }),
+            id: "agent-other",
+            text: other.same_server
+              ? t("This computer's agent is currently linked as %(who)s. Linking here replaces that link.", { who: other.email || "…" })
+              : t("This computer's agent is currently linked to %(server)s. Linking here replaces that link.", { server: other.server }),
           })
         : null,
       agentBlock(s),
@@ -159,6 +184,9 @@ export function renderSettings(s) {
         { class: "set__buttons" },
         h("button", { type: "button", class: "btn btn--sm", text: s.agent_wanted ? t("Stop the agent") : t("Start the agent"), disabled: !s.linked && !s.agent_wanted, onclick: () => invoke("set_agent", { on: !s.agent_wanted }) }),
         s.linked && s.agent.state !== "refused" ? h("button", { type: "button", class: "btn btn--sm", text: t("Link again"), title: t("Link it again to give the agent a new token."), onclick: () => link() }) : null,
+        // Linked as another person on this server: the agent's own block offers nothing to
+        // press (agent.js), so the one explicit step is here.
+        other?.same_server ? h("button", { type: "button", class: "btn btn--sm", id: "link-instead", text: t("Link this computer"), onclick: () => link() }) : null,
       ),
     ),
   )

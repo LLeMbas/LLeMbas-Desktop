@@ -11,11 +11,21 @@ let linking = null // { user_code, uri } while a link waits for its approval
 let linkError = ""
 const watchers = new Set()
 
-/** Linked and allowed into a folder: what an agent chat needs. */
+/**
+ * Whose the computer's link is, where it is not this account's although it is this account's
+ * server: the CLI holds one login, and it is another person's (`agent_other`, src-tauri/src/lib.rs).
+ * The agent is left as it is; null when the link is this account's, or there is none.
+ */
+export function linkedAsOther(s) {
+  const other = s?.agent_other
+  return other?.same_server ? other : null
+}
+
+/** Linked -- as this account -- and allowed into a folder: what an agent chat needs. */
 export function agentReady(s) {
   const a = s?.agent || {}
   const linked = a.state === "running" || (a.state === "elsewhere" && a.detail?.linked)
-  return linked && !!(s.remote?.enabled && s.remote.roots?.length)
+  return linked && !linkedAsOther(s) && !!(s.remote?.enabled && s.remote.roots?.length)
 }
 
 /**
@@ -26,6 +36,17 @@ export function agentState(s) {
   const a = s?.agent || { state: "off" }
   const why = typeof a.detail === "string" ? a.detail : ""
   const noFolders = s?.remote && !(s.remote.enabled && s.remote.roots?.length)
+  // Linked as somebody else on this server: whatever the agent does, it does not do it for this
+  // account. Said as it is, with nothing to press here -- linking this account instead replaces
+  // the other login, and is asked for by itself in Settings.
+  const other = linkedAsOther(s)
+  if (other)
+    return {
+      tone: "warn",
+      action: null,
+      sentence: t("The agent on this computer is linked as %(who)s, not as this account.", { who: other.email || "…" }),
+      more: t("It is left as it is. To link this computer as this account instead, use Link this computer in Settings, under Agent."),
+    }
   switch (a.state) {
     case "not_linked":
       return { tone: "warn", action: "link", sentence: t("This computer is not linked yet."), more: t("Link it to your server, and agent chats can work in its folders.") }

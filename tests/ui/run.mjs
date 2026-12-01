@@ -10545,6 +10545,154 @@ test("ACC: switching accounts, setting default and adding another instance", asy
   assert.deepEqual(p.errors, [])
 })
 
+// --- CON: the connection ------------------------------------------------------------------------
+//
+// Whose the computer's link is (the CLI holds one login, and a sign-in never takes it), and a
+// server's own CA file. Rust decides both (src-tauri/src/lib.rs: `agent_other`, `choose_ca`); the
+// page says what it is told and asks for nothing by itself.
+
+const CON_ACC = { id: "ada@example.org@https://ai.example", server: "https://ai.example", instance_name: "Home", email: "ada@example.org", name: "Ada Example", active: true, default: true, agent_linked: false, ca: "" }
+
+test("CON: the agent linked as another person on this server is said as theirs, and linking this account instead is its own button in Settings", async () => {
+  const p = await page({
+    status: status({ linked: false, accounts: [CON_ACC], agent: { state: "running", detail: null }, agent_linked_server: "https://ai.example", agent_other: { server: "https://ai.example", email: "grace@example.org", same_server: true } }),
+    routes: baseRoutes(),
+    commands: { link_computer: null },
+  })
+  // No green light for this account: the chip says whose it is not.
+  assert.equal(await p.getAttribute("#agent", "data-state"), "other")
+  assert.equal((await p.textContent("#agent-text")).trim(), "agent: another account")
+  await p.click("#settings-btn")
+  await p.waitForSelector("#set-agent .agentbox")
+  const said = await p.textContent("#set-agent .agentbox__text")
+  assert.ok(said.includes("linked as grace@example.org") && said.includes("not as this account"), said)
+  // The agent's own block offers nothing to press: the link is left as it is.
+  assert.equal(await p.locator("#set-agent .agentbox button").count(), 0)
+  const hint = await p.textContent("#agent-other")
+  assert.ok(hint.includes("grace@example.org") && hint.includes("replaces that link"), hint)
+  // Nothing was linked by looking; the one explicit step links this account.
+  assert.deepEqual(await callsOf(p, "link_computer"), [])
+  await p.click("#link-instead")
+  await p.waitForFunction(() => window.__mock.calls.some((c) => c.cmd === "link_computer"))
+  assert.equal((await callsOf(p, "link_computer")).length, 1)
+  assert.deepEqual(p.errors, [])
+})
+
+test("CON: the agent linked to another server is said by that server, and this account's own link is said as it always was", async () => {
+  const far = await page({
+    status: status({ linked: false, accounts: [CON_ACC], agent: { state: "running", detail: null }, agent_linked_server: "https://other.example", agent_other: { server: "https://other.example", email: "", same_server: false } }),
+    routes: baseRoutes(),
+  })
+  assert.equal(await far.getAttribute("#agent", "data-state"), "running")
+  await far.click("#settings-btn")
+  await far.waitForSelector("#set-agent .agentbox")
+  const hint = await far.textContent("#agent-other")
+  assert.ok(hint.includes("https://other.example") && hint.includes("replaces that link"), hint)
+  assert.equal(await far.locator("#link-instead").count(), 0)
+  assert.deepEqual(far.errors, [])
+  // Linked as this account: no word of anybody else, and the agent is the green one.
+  const own = await page({ status: status({ accounts: [{ ...CON_ACC, agent_linked: true }], agent_linked_server: "https://ai.example", agent_other: null }), routes: baseRoutes() })
+  assert.equal(await own.getAttribute("#agent", "data-state"), "running")
+  await own.click("#settings-btn")
+  await own.waitForSelector("#set-agent .agentbox")
+  assert.equal(await own.locator("#agent-other").count(), 0)
+  assert.equal(await own.locator("#link-instead").count(), 0)
+  assert.ok((await own.textContent("#set-agent .agentbox__text")).includes("The agent is running"))
+  assert.deepEqual(own.errors, [])
+})
+
+const CON_PEM = "/home/dev/certs/own-authority.pem"
+const CON_ROW = `#set-account .acc__row[data-account="${CON_ACC.id}"]`
+
+test("CON: a server's CA file is chosen, shown and removed in Settings, and a file that is not one is said there", async () => {
+  // None yet: the file chosen in the system's dialog (read by Rust first) is kept for the account.
+  const p = await page({ status: status({ accounts: [CON_ACC] }), routes: baseRoutes(), commands: { choose_ca: CON_PEM, set_account_ca: { ok: true } } })
+  await p.click("#settings-btn")
+  await p.waitForSelector(`${CON_ROW} [data-ca="choose"]`)
+  assert.ok((await p.textContent(`${CON_ROW} .ca__path`)).includes("No CA file"))
+  assert.equal(await p.locator(`${CON_ROW} [data-ca="remove"]`).count(), 0)
+  await p.click(`${CON_ROW} [data-ca="choose"]`)
+  await p.waitForFunction(() => window.__mock.calls.some((c) => c.cmd === "set_account_ca"))
+  assert.deepEqual(await callsOf(p, "set_account_ca"), [{ id: CON_ACC.id, ca: CON_PEM }])
+  assert.deepEqual(p.errors, [])
+  // One is kept: its path is shown, and Remove takes it away.
+  const kept = await page({ status: status({ accounts: [{ ...CON_ACC, ca: CON_PEM }] }), routes: baseRoutes(), commands: { set_account_ca: { ok: true } } })
+  await kept.click("#settings-btn")
+  await kept.waitForSelector(`${CON_ROW} [data-ca="remove"]`)
+  assert.equal((await kept.textContent(`${CON_ROW} .ca__path`)).trim(), CON_PEM)
+  await kept.click(`${CON_ROW} [data-ca="remove"]`)
+  await kept.waitForFunction(() => window.__mock.calls.some((c) => c.cmd === "set_account_ca"))
+  assert.deepEqual(await callsOf(kept, "set_account_ca"), [{ id: CON_ACC.id, ca: "" }])
+  assert.deepEqual(kept.errors, [])
+  // A file that is not a CA file: said in Rust's words where it was chosen, and nothing is kept.
+  const refusal = "/home/dev/notes.txt is not a CA file: it holds no certificate (a PEM file has a -----BEGIN CERTIFICATE----- block)"
+  const bad = await page({ status: status({ accounts: [CON_ACC] }), routes: baseRoutes(), commands: { choose_ca: { __error: refusal }, set_account_ca: { ok: true } } })
+  await bad.click("#settings-btn")
+  await bad.waitForSelector(`${CON_ROW} [data-ca="choose"]`)
+  await bad.click(`${CON_ROW} [data-ca="choose"]`)
+  await bad.waitForSelector(`${CON_ROW} .status.is-error`)
+  assert.equal((await bad.textContent(`${CON_ROW} .status.is-error`)).trim(), refusal)
+  assert.deepEqual(await callsOf(bad, "set_account_ca"), [])
+  // Cancelling the dialog (nothing chosen) changes nothing and says nothing.
+  const none = await page({ status: status({ accounts: [CON_ACC] }), routes: baseRoutes(), commands: { choose_ca: null, set_account_ca: { ok: true } } })
+  await none.click("#settings-btn")
+  await none.waitForSelector(`${CON_ROW} [data-ca="choose"]`)
+  await none.click(`${CON_ROW} [data-ca="choose"]`)
+  await none.waitForFunction(() => window.__mock.calls.some((c) => c.cmd === "choose_ca"))
+  assert.deepEqual(await callsOf(none, "set_account_ca"), [])
+  assert.equal(await none.locator(`${CON_ROW} .status.is-error`).count(), 0)
+  assert.deepEqual(none.errors, [])
+})
+
+test("CON: the sign-in page gives a server's CA file with its address, under Advanced, and only once one was chosen", async () => {
+  const setup = { wait: "#setup:not([hidden]) #setup-body > *" }
+  const p = await page({ status: status({ account: null, linked: false, server: null, discovery: null }), routes: {}, commands: { choose_ca: CON_PEM, set_server: null } }, setup)
+  // Folded away until it is wanted.
+  assert.equal(await p.locator("#setup-body .adv[open]").count(), 0)
+  await p.fill("#address", "ai.example")
+  await p.click("#setup-body .adv summary")
+  await p.click('#setup-body [data-ca="choose"]')
+  await p.waitForSelector("#setup-body .ca__path bdi")
+  assert.equal((await p.textContent("#setup-body .ca__path")).trim(), CON_PEM)
+  // What was typed is still there, and Advanced stays open on the file.
+  assert.equal(await p.inputValue("#address"), "ai.example")
+  assert.equal(await p.locator("#setup-body .adv[open]").count(), 1)
+  await p.click('#setup-body form button[type="submit"]')
+  await p.waitForFunction(() => window.__mock.calls.some((c) => c.cmd === "set_server"))
+  assert.deepEqual(await callsOf(p, "set_server"), [{ address: "ai.example", ca: CON_PEM }])
+  // Removed again: the server is told so, with an empty one.
+  await p.click('#setup-body [data-ca="remove"]')
+  await p.waitForSelector('#setup-body [data-ca="remove"]', { state: "detached" })
+  await p.fill("#address", "ai.example")
+  await p.click('#setup-body form button[type="submit"]')
+  await p.waitForFunction(() => window.__mock.calls.filter((c) => c.cmd === "set_server").length === 2)
+  assert.deepEqual((await callsOf(p, "set_server"))[1], { address: "ai.example", ca: "" })
+  assert.deepEqual(p.errors, [])
+  // Never touched: the address goes alone, and the server's CA file stays whatever it was.
+  const plain = await page({ status: status({ account: null, linked: false, server: null, discovery: null }), routes: {}, commands: { set_server: null } }, setup)
+  await plain.fill("#address", "ai.example")
+  await plain.click('#setup-body form button[type="submit"]')
+  await plain.waitForFunction(() => window.__mock.calls.some((c) => c.cmd === "set_server"))
+  assert.deepEqual(await callsOf(plain, "set_server"), [{ address: "ai.example" }])
+  assert.deepEqual(plain.errors, [])
+})
+
+test("CON: a terminal that ends with a bare 401 is a lost connection; only the server's own refusal says to sign in again", async () => {
+  for (const [end, signIn] of [
+    [{ code: null, reason: "", status: 401, error: null, challenged: true }, true],
+    [{ code: null, reason: "", status: 401, error: null, challenged: false }, false],
+  ]) {
+    const p = await page(b3({}, [["end", end]]))
+    await openChatRow(p, "chat2")
+    await p.click('#chat-tools [data-terminal-toggle]')
+    // (The server's refusal says to sign in again; anything else is a connection that was lost.)
+    await p.waitForFunction((refused) => (refused ? /Sign in again/ : /The connection was lost/).test(document.querySelector("#terminal-message").textContent), signIn)
+    const said = await p.textContent("#terminal-message")
+    assert.equal(said.includes("Sign in again"), signIn, said)
+    assert.deepEqual(p.errors, [])
+  }
+})
+
 // --- Run ----------------------------------------------------------------------------------------
 
 const only = process.argv[2] || ""

@@ -243,7 +243,8 @@ label, .label { font: var(--text-sm) / var(--leading-tight) var(--font-body); co
 .bar__agent[data-state="running"] .dot, .bar__agent[data-state="elsewhere"] .dot { background: var(--leaf); }
 .bar__agent[data-state="starting"] .dot, .bar__agent[data-state="connecting"] .dot { background: var(--accent); }
 .bar__agent[data-state="failed"] .dot, .bar__agent[data-state="not_linked"] .dot, .bar__agent[data-state="no_folders"] .dot,
-.bar__agent[data-state="waiting"] .dot, .bar__agent[data-state="refused"] .dot, .bar__agent[data-state="elsewhere_waiting"] .dot { background: var(--warning); }
+.bar__agent[data-state="waiting"] .dot, .bar__agent[data-state="refused"] .dot, .bar__agent[data-state="elsewhere_waiting"] .dot,
+.bar__agent[data-state="other"] .dot { background: var(--warning); }
 .bar__agent[data-state="refused"], .bar__agent[data-state="not_linked"] { color: var(--warning); border-color: var(--warning); }
 .bar > .bar__update { height: var(--bar-chip-h); margin: 0 var(--sp-1); padding: 0 var(--sp-3); color: var(--accent-ink); background: var(--accent); border-radius: var(--radius-full); font-size: var(--text-xs); }
 .bar > .bar__update:hover { background: var(--accent-hover); color: var(--accent-ink); }
@@ -2233,6 +2234,14 @@ details[open] > summary .step__chev .icon { transform: rotate(90deg); }
 .acc__badge--def { background: var(--accent-soft); color: var(--accent); }
 .acc__actions { display: flex; flex-wrap: wrap; gap: var(--sp-2); justify-content: flex-end; }
 .acc__known { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
+/* A server's CA file: where it is, then what to do about it -- stacked, so a long path wraps under
+   its own label and never pushes a button off the row. */
+.ca { display: grid; gap: var(--sp-2); min-width: 0; }
+.ca__path { overflow-wrap: anywhere; }
+.ca__actions { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
+.adv > summary { cursor: pointer; min-height: var(--control-h-sm); display: flex; align-items: center; font-size: var(--text-sm); color: var(--ink-muted); }
+.adv[open] > summary { margin-bottom: var(--sp-2); }
+.adv__body { display: grid; gap: var(--sp-2); }
 .set__words { display: grid; gap: var(--sp-1); min-width: 0; }
 .set__label { font-size: var(--text-sm); font-weight: 600; overflow-wrap: anywhere; }
 .set__hint { font-size: var(--text-xs); color: var(--ink-muted); }

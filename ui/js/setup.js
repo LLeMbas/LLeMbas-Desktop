@@ -6,9 +6,12 @@
 
 import { $, h, clear } from "./dom.js"
 import { invoke, listen, why } from "./bridge.js"
+import { advanced, withCa } from "./accounts.js"
 
 let code = null // the code being approved, while signing in
 let failed = ""
+let ca = null // the server's CA file as chosen on this page: a path, "" for none; null while untouched
+let caProblem = ""
 
 export function renderSetup(s) {
   const box = clear($("setup-body"))
@@ -45,7 +48,7 @@ export function renderSetup(s) {
     hint.className = "hint"
     hint.textContent = t("Looking for a LLeMbas server there…")
     try {
-      await invoke("set_server", { address: address.value })
+      await invoke("set_server", withCa({ address: address.value }, ca))
     } catch (err) {
       hint.className = "hint is-error"
       hint.textContent = why(err)
@@ -54,6 +57,21 @@ export function renderSetup(s) {
     }
   })
   server.append(form)
+  // A server with a certificate authority of its own: its CA file goes with the address, and is
+  // used from the next Connect on. What was typed stays typed while one is chosen.
+  server.append(
+    advanced(
+      ca ?? s.ca ?? "",
+      (path, problem) => {
+        caProblem = problem || ""
+        if (path !== null) ca = path
+        const typed = address.value
+        renderSetup(s)
+        $("address").value = typed
+      },
+      caProblem,
+    ),
+  )
   if (s.refused && s.server) {
     server.append(h("div", { class: "row--buttons" }, h("button", { type: "button", class: "btn", text: t("Try again"), onclick: () => invoke("recheck_server") })))
   }
@@ -64,7 +82,9 @@ export function renderSetup(s) {
     // The same approval links this computer unless the agent's link works already (Rust decides
     // the same way, `link_works`).
     const linked = s.agent?.state === "running" || (s.agent?.state === "elsewhere" && s.agent.detail?.linked)
-    const both = s.discovery.one_approval && !linked
+    // (Nor where the CLI is logged in to another server, or this server's link protocol is not
+    // the bundled CLI's: the link is left alone then.)
+    const both = s.discovery.one_approval && !linked && !s.agent_other && !s.discovery.agent_refused
     sign.append(h("p", { class: "muted", text: both ? t("The app signs in to your server once, in your browser, as any device does. It may then read and write your chats, as the web interface does, and the same approval links this computer for the agent.") : t("The app signs in to your server once, in your browser, as any device does. It may then read and write your chats, as the web interface does.") }))
     if (s.signing_in && code) {
       sign.append(

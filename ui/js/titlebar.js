@@ -5,7 +5,7 @@
 
 import { $, h, icon, ICONS } from "./dom.js"
 import { invoke, listen, win } from "./bridge.js"
-import { agentBlock, onAgentChange } from "./agent.js"
+import { agentBlock, linkedAsOther, onAgentChange } from "./agent.js"
 import { openAccountSwitcher } from "./accounts.js"
 import { popover, closePopover } from "./popup.js"
 
@@ -21,6 +21,7 @@ const WORDS = {
   elsewhere_waiting: () => t("agent waiting"),
   failed: () => t("agent stopped"),
   no_folders: () => t("agent: no folders"),
+  other: () => t("agent: another account"),
 }
 
 let ctx = null // { status(), openSettings() }
@@ -34,6 +35,8 @@ export function pillState(s) {
   const a = s.agent
   const noFolders = s.remote && !(s.remote.enabled && s.remote.roots.length)
   const linked = a.state === "running" || (a.state === "elsewhere" && a.detail?.linked)
+  // The link is another person's on this server: no green light for this account.
+  if (linkedAsOther(s)) return "other"
   if (linked && noFolders) return "no_folders"
   if (a.state === "elsewhere" && !a.detail?.linked) return "elsewhere_waiting"
   return a.state
