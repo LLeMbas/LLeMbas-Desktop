@@ -526,7 +526,7 @@ fn keep_ca(app: &App, base: &str) {
 /// Nothing is trusted by this; the path is then given with the server's address.
 #[tauri::command]
 async fn choose_ca(handle: AppHandle) -> Result<Option<String>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || -> Result<Option<String>, String> {
         let picked = handle
             .dialog()
             .file()
