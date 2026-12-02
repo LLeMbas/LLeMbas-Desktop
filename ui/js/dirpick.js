@@ -42,7 +42,7 @@ export function pickDirectory({ device, name, value = "", recent = [] }) {
     const form = h(
       "form",
       { class: "dialog__body dirs", method: "dialog" },
-      h("h2", { class: "dialog__title", id: "dirs-title", text: t("Folder on %(device)s", { device: name || t("Another device") }) }),
+      h("h2", { class: "dialog__title", id: "dirs-title", text: t("Folder on %(device)s", { device: name || t("Another computer") }) }),
       h("p", { class: "dirs__where" }, icon(ICONS.folder), where),
       model,
       said,

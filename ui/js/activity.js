@@ -469,7 +469,7 @@ function environmentPart(c) {
     { class: "env", title: dir },
     icon(ICONS.folder),
     h("bdi", { class: "env__name", text: name }),
-    h("span", { class: "env__where", text: here ? t("This computer") : t("Another device") }),
+    h("span", { class: "env__where", text: here ? t("This computer") : t("Another computer") }),
   )
 }
 

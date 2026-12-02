@@ -57,7 +57,7 @@ export async function scopePopover(anchor, chat) {
     const families = scope.families || []
     const skills = scope.skills || []
     const allow = scope.allow || []
-    if (families.length || skills.length) body.append(h("p", { class: "muted scope__hint", text: t("Switched off here only. What is on to begin with is your default for this model, in Settings → Models.") }))
+    if (families.length || skills.length) body.append(h("p", { class: "muted scope__hint", text: t("Switched off here only. What is on to begin with is your default for this model, set in the web interface under Settings → Models.") }))
     if (families.length) {
       body.append(
         h("p", { class: "pop__title", text: t("Tools") }),

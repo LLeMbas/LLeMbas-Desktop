@@ -18,5 +18,7 @@ if grep -nE '\.(innerHTML|outerHTML)\s*=|insertAdjacentHTML|document\.write' ui/
 fi
 # Every class the page uses has a rule in a style sheet, or is listed as a hook with its reason.
 node scripts/check-classes.mjs || bad=1
+# Every sentence written out in the page has its row in the generated catalogue, in every language.
+node scripts/check-words.mjs || bad=1
 [ "$bad" -eq 0 ] && echo "check-ui: the page's scripts parse, and none sets HTML"
 exit "$bad"

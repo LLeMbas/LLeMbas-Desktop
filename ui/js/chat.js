@@ -202,7 +202,7 @@ function terminalTarget() {
     if (draft.kind !== "agent" || !draft.dir) return null
     const device = deviceOf(draftDevice())
     if (!device?.terminal) return null
-    return { device: device.id, directory: draft.dir, name: device.name || (draftHere() ? t("This computer") : t("Another device")) }
+    return { device: device.id, directory: draft.dir, name: device.name || (draftHere() ? t("This computer") : t("Another computer")) }
   }
   const chat = open?.chat
   if (chat?.kind !== "agent" || !chat.device) return null
@@ -1853,7 +1853,7 @@ function renderHead(chat) {
         { class: `place${here ? " is-here" : ""}`, title: chat.device.directory },
         icon(ICONS.folder),
         h("span", { class: "place__name", text: folderName(chat.device.directory) }),
-        h("span", { class: "place__where", text: here ? t("This computer") : t("Another device") }),
+        h("span", { class: "place__where", text: here ? t("This computer") : t("Another computer") }),
       ),
     )
     // The Terminal panel where the chat's device opens one (`GET /devices` says so per device);
@@ -2197,7 +2197,7 @@ function deviceChip(others) {
 /** The computer a new agent chat works on, in a word: this one, or the other's name. */
 function deviceWord() {
   const current = deviceOf(draftDevice())
-  return draftHere() ? t("This computer") : current?.name || current?.host || t("Another device")
+  return draftHere() ? t("This computer") : current?.name || current?.host || t("Another computer")
 }
 
 // --- Where a new agent chat works: one slim bar above the composer --------------------------------
@@ -2255,7 +2255,7 @@ function renderTarget(chips, words) {
  * directories, dirpick.js), one it has worked in, or one typed.
  */
 function elsewhereFolderChip(device, value, onChange) {
-  const name = deviceOf(device)?.name || t("Another device")
+  const name = deviceOf(device)?.name || t("Another computer")
   // The chips are drawn again by a choice: the focus goes back to the folder's chip as it now is.
   // (Also after a dialog closed without one: the chip it was opened from may have been drawn anew.)
   const toChip = () => [...document.querySelectorAll("#chat-target .cchip--folder, #target-sum")].find((c) => c.offsetParent !== null)?.focus()
@@ -3047,7 +3047,7 @@ function renderHello() {
       "p",
       { class: "hello__sub" },
       kind === "agent" && !draftHere()
-        ? t("An agent chat works in a folder on %(device)s, through the LLeMbas agent there.", { device: deviceOf(draftDevice())?.name || t("Another device") })
+        ? t("An agent chat works in a folder on %(device)s, through the LLeMbas agent there.", { device: deviceOf(draftDevice())?.name || t("Another computer") })
         : kind === "agent"
         ? t("An agent chat works in a folder on this computer, through the agent built into this app.")
         : t("A chat on %(server)s, with your account's models and files.", { server: server || t("Server") }),

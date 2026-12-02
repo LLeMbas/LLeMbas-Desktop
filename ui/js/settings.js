@@ -79,7 +79,7 @@ export function renderSettings(s) {
         ? h("button", {
             type: "button",
             class: "btn btn--sm btn--primary",
-            text: t("Switch"),
+            text: t("Switch to this account"),
             onclick: () => switchAccount(a.id).catch(() => {}),
           })
         : null,
@@ -142,7 +142,7 @@ export function renderSettings(s) {
       t("Accounts"),
       h("p", {
         class: "set__intro",
-        text: t("Switch between accounts and LLeMbas instances. The default account opens when the app starts."),
+        text: t("Switch between your accounts and LLeMbas servers. The default account opens when the app starts."),
       }),
       h("div", { class: "acc__list" }, accountRows),
       h(
@@ -152,7 +152,7 @@ export function renderSettings(s) {
           type: "button",
           class: "btn btn--sm btn--primary",
           id: "add-account-btn",
-          text: t("Add account or instance…"),
+          text: t("Add an account or a server…"),
           onclick: () => openAddAccount(),
         }),
       ),

@@ -219,7 +219,7 @@ function row(c) {
       type: "button",
       class: `chatrow${c.unread ? " is-unread" : ""}`,
       dataset: { id: c.id, kind: c.kind },
-      title: agent && c.device?.directory ? `${title}\n${c.device.directory}${elsewhere ? ` · ${t("Another device")}` : ""}` : title,
+      title: agent && c.device?.directory ? `${title}\n${c.device.directory}${elsewhere ? ` · ${t("Another computer")}` : ""}` : title,
     },
     h("span", { class: `chatrow__icon${agent ? " is-agent" : ""}` }, icon(agent ? ICONS.terminal : ICONS.chat)),
     h("span", { class: "chatrow__title", text: title }),

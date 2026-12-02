@@ -316,8 +316,8 @@ function commands() {
     { label: t("Archived"), run: showArchivedPage },
     { label: t("Memory"), run: () => showMemoryPage() },
     { label: t("Settings"), run: () => showSettings(true) },
-    { label: t("Switch account or instance…"), run: () => openAccountSwitcher($("host"), status, (section) => showSettings(true, section)) },
-    { label: t("Add account or instance…"), run: () => openAddAccount() },
+    { label: t("Switch account or server…"), run: () => openAccountSwitcher($("host"), status, (section) => showSettings(true, section)) },
+    { label: t("Add an account or a server…"), run: () => openAddAccount() },
   ]
   if (canDraw(me)) out.push({ label: t("Draw a picture"), run: openDraw })
   if (openChatId()) out.push({ label: panelOpen() ? t("Close the activity panel") : t("Open the activity panel"), run: togglePanel })

@@ -119,7 +119,7 @@ export function openAccountSwitcher(anchor, s, openSettings) {
   if (items.length) items.push(null)
   items.push(
     {
-      label: t("Add account or instance…"),
+      label: t("Add an account or a server…"),
       lead: icon(ICONS.plus),
       run: () => openAddAccount(),
     },
@@ -153,8 +153,8 @@ function redrawDialog() {
   const knownServers = [...new Set(accountList(s).map((a) => a.server).filter(Boolean))]
   const body = clear(dialogEl.querySelector(".dialog__body"))
   body.append(
-    h("h2", { class: "dialog__title", text: t("Add account or instance") }),
-    h("p", { class: "muted", text: t("Sign in to another LLeMbas 2.0 server, or another account on one you already use.") }),
+    h("h2", { class: "dialog__title", text: t("Add an account or a server") }),
+    h("p", { class: "muted", text: t("Sign in to another LLeMbas server, or to another account on a server you already use.") }),
   )
 
   if (knownServers.length && !addBusy) {
