@@ -2227,7 +2227,9 @@ details[open] > summary .step__chev .icon { transform: rotate(90deg); }
 .set__line { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--sp-4); align-items: center; padding-top: var(--sp-3); border-top: var(--border-w) solid var(--border); }
 .set__card > .set__line:first-child { padding-top: 0; border-top: 0; }
 .acc__list { display: grid; gap: var(--sp-2); }
-.acc__row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--sp-3); align-items: center; padding-top: var(--sp-3); border-top: var(--border-w) solid var(--border); }
+/* (The buttons' column takes half the row at most and wraps inside it: left to its content it
+   would take the whole row on a narrow window and leave the account's name no room at all.) */
+.acc__row { display: grid; grid-template-columns: minmax(0, 1fr) fit-content(50%); gap: var(--sp-3); align-items: center; padding-top: var(--sp-3); border-top: var(--border-w) solid var(--border); }
 .acc__row:first-child { padding-top: 0; border-top: 0; }
 .acc__meta { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
 .acc__badge { padding: 1px var(--sp-2); font-size: var(--text-xs); font-weight: 500; border-radius: var(--radius-full); background: var(--surface-hover); color: var(--ink-muted); }
@@ -2500,6 +2502,8 @@ details[open] > summary .step__chev .icon { transform: rotate(90deg); }
   .settings__body { padding: var(--sp-4) var(--sp-3) var(--sp-8); }
   .set__line { grid-template-columns: minmax(0, 1fr); }
   .set__control { justify-items: start; }
+  .acc__row { grid-template-columns: minmax(0, 1fr); }
+  .acc__actions { justify-content: flex-start; }
   .runs { grid-template-columns: minmax(0, 1fr); }
   .run { grid-template-columns: minmax(0, 1fr) auto; }
   .run__model { display: none; }

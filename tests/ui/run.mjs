@@ -10545,6 +10545,115 @@ test("ACC: switching accounts, setting default and adding another instance", asy
   assert.deepEqual(p.errors, [])
 })
 
+test("ACC: an answer for the account before, come after the switch, is not taken for the account in the window", async () => {
+  // The first account's /me is slow; the second's says it may start no chat.
+  const p = await page({ status: status(), routes: baseRoutes(), hold: ["GET /me"], asked: ["GET /me"] })
+  await p.waitForFunction(() => window.__mock.held("GET /me") === 1)
+  await p.evaluate(() => {
+    // (Only the answer already asked for goes on waiting: the next account's comes at once.)
+    window.__mockConfig.hold = []
+    window.__mock.answer("GET /me", { id: "u2", name: "Bo Work", email: "bo@work.example", theme: "moria", language: "en", permissions: { "chat.create": false } })
+  })
+  const second = status({ server: "https://work.example", account: { name: "Bo Work", email: "bo@work.example" } })
+  await p.evaluate((s) => window.__mock.emit("status", s), second)
+  await p.waitForFunction(() => document.getElementById("new-chat-btn").disabled === true)
+  // The first account's answer arrives now: it says nothing of the account in the window.
+  await p.evaluate(() => window.__mock.release("GET /me"))
+  await p.evaluate(() => new Promise((done) => setTimeout(done, 150)))
+  assert.equal(await p.evaluate(() => document.getElementById("new-chat-btn").disabled), true)
+  assert.deepEqual(p.errors, [])
+})
+
+test("ACC: an address edited after it was looked up is looked up again before anything is signed in to", async () => {
+  const p = await page({
+    status: status(),
+    routes: baseRoutes(),
+    commands: { probe_server: { base: "https://third.example", name: "Third", version: "2.0.0", one_approval: false }, add_sign_in: null },
+  })
+  await p.click("#settings-btn")
+  await p.click("#add-account-btn")
+  await p.waitForSelector("#add-account-dialog[open]")
+  await p.fill("#add-account-address", "third.example")
+  await p.locator('#add-account-dialog button[type="submit"]').click()
+  // Found: its line, and Sign in.
+  await p.waitForSelector("#add-account-dialog .dialog__actions .btn--primary")
+  assert.equal(await p.inputValue("#add-account-address"), "https://third.example")
+  // Edited: what was found is no longer what is typed -- no Sign in to press for it (pressing
+  // it used to leave the dialog waiting for ever), and the typing goes on in the same box.
+  await p.focus("#add-account-address")
+  await p.keyboard.press("End")
+  await p.keyboard.type("x")
+  await p.waitForSelector("#add-account-dialog .dialog__actions .btn--primary", { state: "detached" })
+  assert.equal(await p.evaluate(() => document.activeElement?.id), "add-account-address")
+  await p.keyboard.type("y")
+  assert.equal(await p.inputValue("#add-account-address"), "https://third.examplexy")
+  assert.equal(await p.locator("#add-account-dialog .hint").count(), 0)
+  assert.deepEqual(await callsOf(p, "add_sign_in"), [])
+  // Looked up again, and signed in to where it was found.
+  await p.locator('#add-account-dialog button[type="submit"]').click()
+  await p.waitForSelector("#add-account-dialog .dialog__actions .btn--primary")
+  await p.click("#add-account-dialog .dialog__actions .btn--primary")
+  await p.waitForFunction(() => window.__mock.calls.some((c) => c.cmd === "add_sign_in"))
+  assert.deepEqual(await callsOf(p, "add_sign_in"), [{ address: "https://third.example" }])
+  assert.deepEqual(p.errors, [])
+})
+
+test("ACC: the accounts' sentences are said in the language chosen, and a row keeps room for the account's name on a narrow window", async () => {
+  const accA = { id: "ada@example.org@https://ai.example", server: "https://ai.example", instance_name: "Home", email: "ada@example.org", name: "Ada Example", active: true, default: true, agent_linked: true, ca: "" }
+  const accB = { id: "bo@work.example@https://work.example", server: "https://work.example", instance_name: "Work", email: "bo@work.example", name: "Bo Work", active: false, default: false, agent_linked: false, ca: "" }
+  const config = () => ({ status: status({ accounts: [accA, accB], default_account: accA.id, agent_linked_server: accA.server }), routes: baseRoutes() })
+  const rowB = '#set-account .acc__row[data-account="bo@work.example@https://work.example"]'
+  // Slovak: every sentence of the accounts is in the catalogue (they were English in every language).
+  const p = await page(config(), { lang: "sk" })
+  await p.click("#settings-btn")
+  await p.waitForSelector(rowB)
+  assert.equal((await p.textContent("#set-account-h")).trim(), "Účty")
+  assert.equal((await p.textContent("#add-account-btn")).trim(), "Pridať účet alebo server…")
+  const buttons = (await p.locator(`${rowB} .acc__actions button`).allTextContents()).map((x) => x.trim())
+  assert.deepEqual(buttons, ["Prepnúť na tento účet", "Nastaviť ako predvolený", "Odhlásiť sa"])
+  const badges = (await p.locator('#set-account .acc__row[data-active="true"] .acc__badge').allTextContents()).map((x) => x.trim())
+  assert.deepEqual(badges, ["Predvolené", "Používa sa"])
+  // Not stacked at this width: the buttons' column takes half the row at most, so the name keeps the rest.
+  const wide = await p.evaluate((sel) => {
+    const row = document.querySelector(sel)
+    return { row: row.getBoundingClientRect().width, words: row.querySelector(".set__words").getBoundingClientRect().width }
+  }, rowB)
+  assert.ok(wide.row > 400, `the row is ${wide.row} px wide`)
+  assert.ok(wide.words >= wide.row * 0.45, `the name has ${wide.words} of the row's ${wide.row} px`)
+  // The title bar's menu and the dialog it opens.
+  await p.click("#host")
+  await p.waitForSelector('.menu [role="menuitem"]')
+  const items = (await p.locator('.menu [role="menuitem"]').allTextContents()).map((x) => x.trim())
+  assert.ok(items.some((x) => x.includes("Pridať účet alebo server…")), `no Add in ${items}`)
+  assert.ok(items.some((x) => x.includes("Spravovať účty…")), `no Manage in ${items}`)
+  await p.locator('.menu [role="menuitem"]', { hasText: "Pridať účet alebo server…" }).click()
+  await p.waitForSelector("#add-account-dialog[open]")
+  assert.equal((await p.textContent("#add-account-dialog .dialog__title")).trim(), "Pridať účet alebo server")
+  assert.deepEqual(p.errors, [])
+
+  // A narrow window: the row is stacked, the name and the address have the row's width, every
+  // button is inside the row, and nothing of the accounts runs out sideways.
+  const n = await page(config(), { width: 390, height: 844, lang: "sk" })
+  await n.evaluate(() => document.getElementById("settings-btn").click())
+  await n.waitForSelector(rowB)
+  const narrow = await n.evaluate((sel) => {
+    const row = document.querySelector(sel)
+    const box = row.getBoundingClientRect()
+    const words = row.querySelector(".set__words").getBoundingClientRect()
+    const out = [...row.querySelectorAll(".acc__actions button")].filter((b) => {
+      const r = b.getBoundingClientRect()
+      return r.left < box.left - 0.5 || r.right > box.right + 0.5 || r.width < 1
+    }).length
+    const section = document.getElementById("set-account")
+    return { row: box.width, words: words.width, out, sideways: section.scrollWidth - section.clientWidth }
+  }, rowB)
+  assert.ok(narrow.row > 200, `the row is ${narrow.row} px wide`)
+  assert.ok(narrow.words >= narrow.row - 1, `the name has ${narrow.words} of the row's ${narrow.row} px`)
+  assert.equal(narrow.out, 0)
+  assert.ok(narrow.sideways <= 1, `the accounts run out sideways by ${narrow.sideways} px`)
+  assert.deepEqual(n.errors, [])
+})
+
 // --- CON: the connection ------------------------------------------------------------------------
 //
 // Whose the computer's link is (the CLI holds one login, and a sign-in never takes it), and a
@@ -10675,6 +10784,25 @@ test("CON: the sign-in page gives a server's CA file with its address, under Adv
   await plain.waitForFunction(() => window.__mock.calls.some((c) => c.cmd === "set_server"))
   assert.deepEqual(await callsOf(plain, "set_server"), [{ address: "ai.example" }])
   assert.deepEqual(plain.errors, [])
+})
+
+test("CON: a CA file chosen on the sign-in page goes with the server it was chosen for, never with the next address typed", async () => {
+  const setup = { wait: "#setup:not([hidden]) #setup-body > *" }
+  const p = await page({ status: status({ account: null, linked: false, server: null, discovery: null }), routes: {}, commands: { choose_ca: CON_PEM, set_server: null } }, setup)
+  await p.fill("#address", "ai.example")
+  await p.click("#setup-body .adv summary")
+  await p.click('#setup-body [data-ca="choose"]')
+  await p.waitForSelector("#setup-body .ca__path bdi")
+  await p.click('#setup-body form button[type="submit"]')
+  await p.waitForFunction(() => window.__mock.calls.some((c) => c.cmd === "set_server"))
+  assert.deepEqual(await callsOf(p, "set_server"), [{ address: "ai.example", ca: CON_PEM }])
+  // Connected: the file is that server's now. Another address is asked for by itself -- the
+  // first server's authority is not handed on as trusted for the second.
+  await p.fill("#address", "other.example")
+  await p.click('#setup-body form button[type="submit"]')
+  await p.waitForFunction(() => window.__mock.calls.filter((c) => c.cmd === "set_server").length === 2)
+  assert.deepEqual((await callsOf(p, "set_server"))[1], { address: "other.example" })
+  assert.deepEqual(p.errors, [])
 })
 
 test("CON: a terminal that ends with a bare 401 is a lost connection; only the server's own refusal says to sign in again", async () => {

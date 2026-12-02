@@ -126,10 +126,18 @@ function route() {
   }
 }
 
+// Which sign-in the app was last started for. What is read for one is the server's answer to
+// that account's token: an answer that comes after the window went on to another account (or to
+// the sign-in page) is not the account's in the window, and is dropped.
+let signIn = 0
+
 async function startApp() {
   started = true
+  const mine = ++signIn
   try {
-    me = await get("/me")
+    const read = await get("/me")
+    if (mine !== signIn) return
+    me = read
     noteMe(me)
     voiceFor(me)
     // An edit the last sign-out took the screen from under: back for the same person on the
@@ -140,10 +148,12 @@ async function startApp() {
       keptFor = ""
     }
   } catch (err) {
+    if (mine !== signIn) return
     $("thread-note").textContent = why(err)
     $("thread-note").hidden = false
   }
   await Promise.all([loadModels(), loadDevices()])
+  if (mine !== signIn) return
   $("new-chat-btn").disabled = me?.permissions && me.permissions["chat.create"] === false
   allowAttach(me?.permissions?.["files.upload"] !== false)
   accountButton()
@@ -155,6 +165,7 @@ async function startApp() {
 
 function stopApp() {
   started = false
+  signIn += 1
   closeChat()
   // Nothing of the account's list is kept, and nothing is looked for in it.
   resetList()
@@ -172,13 +183,15 @@ let modelsAt = 0 // when /models was last read
 
 /** The account's models, with what a new chat on each is offered. `keep`: a failed read keeps the last list. */
 async function loadModels({ keep = false } = {}) {
+  const mine = signIn
   try {
     const r = await get("/models")
+    if (mine !== signIn) return
     models = forChat(r.models)
     noteSubagentsCap(r.subagents_cap)
     modelsAt = Date.now()
   } catch {
-    if (!keep) models = []
+    if (mine === signIn && !keep) models = []
   }
 }
 
@@ -186,10 +199,12 @@ async function loadModels({ keep = false } = {}) {
 const DEVICES_EVERY = 5000
 
 async function loadDevices() {
+  const mine = signIn
   try {
-    devices = (await get("/devices")).devices || []
+    const read = (await get("/devices")).devices || []
+    if (mine === signIn) devices = read
   } catch {
-    devices = []
+    if (mine === signIn) devices = []
   }
 }
 

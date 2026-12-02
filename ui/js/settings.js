@@ -294,8 +294,11 @@ async function askMcp(server) {
   mcpFor = server
   try {
     const r = await get("/mcp")
+    // (An answer for the account before, come late: not this one's servers.)
+    if (mcpFor !== server) return
     mcp = Array.isArray(r?.servers) ? r.servers : null
   } catch {
+    if (mcpFor !== server) return
     mcp = null
   }
   if (!$("settings").hidden) renderSettings(current())

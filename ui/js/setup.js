@@ -7,6 +7,7 @@
 import { $, h, clear } from "./dom.js"
 import { invoke, listen, why } from "./bridge.js"
 import { advanced, withCa } from "./accounts.js"
+import { agentLinked } from "./agent.js"
 
 let code = null // the code being approved, while signing in
 let failed = ""
@@ -47,8 +48,14 @@ export function renderSetup(s) {
     connect.disabled = true
     hint.className = "hint"
     hint.textContent = t("Looking for a LLeMbas server there…")
+    // (Why the last sign-in failed was said of the server before: not of the one asked for now.)
+    failed = ""
     try {
       await invoke("set_server", withCa({ address: address.value }, ca))
+      // The server has its CA file now and says so itself (`s.ca`): what was chosen on this page
+      // is no longer a choice in waiting, and is never handed on with another server's address.
+      ca = null
+      caProblem = ""
     } catch (err) {
       hint.className = "hint is-error"
       hint.textContent = why(err)
@@ -81,7 +88,7 @@ export function renderSetup(s) {
     const sign = h("section", { "aria-labelledby": "setup-sign-h" }, h("h2", { id: "setup-sign-h", text: t("Sign in") }))
     // The same approval links this computer unless the agent's link works already (Rust decides
     // the same way, `link_works`).
-    const linked = s.agent?.state === "running" || (s.agent?.state === "elsewhere" && s.agent.detail?.linked)
+    const linked = agentLinked(s)
     // (Nor where the CLI is logged in to another server, or this server's link protocol is not
     // the bundled CLI's: the link is left alone then.)
     const both = s.discovery.one_approval && !linked && !s.agent_other && !s.discovery.agent_refused

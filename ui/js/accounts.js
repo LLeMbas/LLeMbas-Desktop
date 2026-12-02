@@ -192,7 +192,18 @@ function redrawDialog() {
     "aria-label": t("Address of your LLeMbas server"),
     oninput: (e) => {
       addAddress = e.target.value
+      if (!addDiscovery || e.isComposing) return
+      // What was found was found at the address before: its line and its Sign in go, and the
+      // address as it now stands is looked up with Connect. The box is drawn again, so the
+      // typing goes on where it was.
       addDiscovery = null
+      const at = e.target.selectionStart
+      redrawDialog()
+      const again = dialogEl?.querySelector("#add-account-address")
+      again?.focus()
+      try {
+        again?.setSelectionRange(at, at)
+      } catch {}
     },
   })
   const probeBtn = h("button", {
@@ -275,10 +286,12 @@ function redrawDialog() {
         text: addBusy ? t("Waiting for the browser…") : t("Sign in"),
         disabled: addBusy,
         onclick: () => {
+          // (Signed in to where the server was found, said before the dialog is drawn again.)
+          const address = addDiscovery?.base || addAddress
           addBusy = true
           addError = ""
           redrawDialog()
-          invoke("add_sign_in", withCa({ address: addDiscovery.base || addAddress }, addCa)).catch((err) => {
+          invoke("add_sign_in", withCa({ address }, addCa)).catch((err) => {
             addBusy = false
             addError = why(err)
             redrawDialog()

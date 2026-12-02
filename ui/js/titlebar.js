@@ -5,7 +5,7 @@
 
 import { $, h, icon, ICONS } from "./dom.js"
 import { invoke, listen, win } from "./bridge.js"
-import { agentBlock, linkedAsOther, onAgentChange } from "./agent.js"
+import { agentBlock, agentLinked, linkedAsOther, onAgentChange } from "./agent.js"
 import { openAccountSwitcher } from "./accounts.js"
 import { popover, closePopover } from "./popup.js"
 
@@ -34,7 +34,7 @@ let pop = null
 export function pillState(s) {
   const a = s.agent
   const noFolders = s.remote && !(s.remote.enabled && s.remote.roots.length)
-  const linked = a.state === "running" || (a.state === "elsewhere" && a.detail?.linked)
+  const linked = agentLinked(s)
   // The link is another person's on this server: no green light for this account.
   if (linkedAsOther(s)) return "other"
   if (linked && noFolders) return "no_folders"

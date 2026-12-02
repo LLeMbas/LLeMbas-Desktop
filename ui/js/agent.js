@@ -21,11 +21,18 @@ export function linkedAsOther(s) {
   return other?.same_server ? other : null
 }
 
+/**
+ * The agent's link works: the app's own agent runs, or a LLeMbas CLI service started by hand
+ * does and says it is linked. Said in one place, as Rust says it in one (`link_works`).
+ */
+export function agentLinked(s) {
+  const a = s?.agent || {}
+  return a.state === "running" || (a.state === "elsewhere" && !!a.detail?.linked)
+}
+
 /** Linked -- as this account -- and allowed into a folder: what an agent chat needs. */
 export function agentReady(s) {
-  const a = s?.agent || {}
-  const linked = a.state === "running" || (a.state === "elsewhere" && a.detail?.linked)
-  return linked && !linkedAsOther(s) && !!(s.remote?.enabled && s.remote.roots?.length)
+  return agentLinked(s) && !linkedAsOther(s) && !!(s.remote?.enabled && s.remote.roots?.length)
 }
 
 /**
