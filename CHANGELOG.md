@@ -6,6 +6,54 @@ All notable changes to LLeMbas Desktop. The format follows
 
 ## Unreleased
 
+A round of checking: the words, what the pages promise, and what happens when accounts are
+switched.
+
+### Fixed
+
+- **The sentences of several accounts are translated.** Everything said about accounts — the
+  title bar's menu, *Settings → Accounts*, the dialog that adds one, whose link the computer
+  holds — showed in English whatever language was chosen: the sentences had never been given to
+  the generator of the catalogue. They are in all eight languages now (translations not yet
+  proofread), and `scripts/check-ui.sh` refuses a sentence written on the page that the
+  catalogue does not have, so the next one cannot be forgotten the same way.
+- **Adding an account: an address edited after it was looked up no longer leaves the dialog
+  waiting for ever.** *Sign in* stayed on show for the server found before; pressing it after
+  the address had been changed failed without a word and left the dialog busy, with only
+  *Cancel* to press. Editing the address now takes the line about the server found and its
+  *Sign in* away, and the address as it stands is looked up again with *Connect*.
+- **A CA file chosen on the sign-in page goes with the server it was chosen for only.** The
+  page kept the file after *Connect* and handed it on with every address typed afterwards —
+  another server would have been given the first one's authority as trusted. It is the
+  server's once connected, and the next address is asked for by itself. A failed sign-in's
+  sentence no longer stays under another server either.
+- **An answer for the account before, come after a switch, is not taken for the account in the
+  window.** A slow server's answer to who the person is, their models, their linked computers
+  or the MCP servers could arrive after the window had gone on to another account, and was then
+  shown — and acted on: what the person may do — as that account's.
+- **Settings → Accounts keeps room for the account's name.** The buttons' column took what its
+  three buttons asked for; on a narrow window, and in a language with longer words, nothing was
+  left for the name, the address and the CA file. The buttons take half the row at most and
+  wrap, and under a narrow window they go under the name.
+
+### Changed
+
+- **One word for one thing.** Where the app means a server it says *server*, not *instance*:
+  *Add an account or a server…* (was *Add account or instance…*), *Switch account or server…*.
+  A linked computer that is not this one is *Another computer* (was *Another device*). The
+  button that goes to another saved account says *Switch to this account* (was *Switch*, which
+  the catalogue would have translated as the noun).
+- **A chat's tools and skills say where the default is set.** "…your default for this model, in
+  Settings → Models" pointed at a page this app does not have; it now says that it is set in the
+  web interface.
+- The README follows the app: a chat's settings are in its header, the sign-ins are kept in
+  `accounts.json`, and the workspace, the terminal, several accounts and a server's CA file are
+  described.
+
+### Removed
+
+- Five sentences no page says any more, from the catalogue and its generator.
+
 ## [1.0.0-beta.18] — 2026-12-01
 
 Carries LLeMbas CLI 2.0.0-beta.18.

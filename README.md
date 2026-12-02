@@ -9,8 +9,15 @@ an app of its own.
   them, follow them and answer them in the app.
 - **Your server's chats** beside them: the same account, models and permissions as in the browser.
 - **A chat app's shape**: a slim sidebar with your chats of both kinds by day, a new chat that is
-  a chat page, and the chat's folder, mode, model, effort and team size as chips in the message
-  box.
+  a chat page, and the chat's mode, model, effort and subagents in its header; where a new agent
+  chat works -- the computer, the folder -- in a bar above the message box.
+- **A workspace**: a folder's files as a tree and tabs, on this computer, on another linked
+  computer or on the server, with the chat beside them and a terminal under them; a rewrite of
+  the selection that you accept or reject change by change.
+- **A terminal** on the computer an agent chat works on, where that computer allows it.
+- **Several accounts and servers**: add another from the title bar or Settings and switch
+  between them; one is the default the app opens with. A server whose certificate comes from an
+  authority of its own can be given that authority's certificate as a CA file.
 - **Scheduled tasks** (with a server that has them): the list, each task's history and *Run now*,
   and a new one said in your own words, with its next runs shown before you save. Two types:
   **Chat**, which runs on the server, and **Agentic**, which runs as an agent on one of your
@@ -79,8 +86,8 @@ built into the app before anything is installed. Betas are not offered as update
    new agent chat, in the agent's panel in the title bar, or in **Settings** -- is a second one.)
 2. Choose the folders the agent may work in (Settings, *Add folder…*); a new computer allows none
    until you do.
-3. **New chat**, **Agent**: pick one of those folders, a mode and a model in the chips under the
-   message box, and write.
+3. **New chat**, **Agent**: pick one of those folders and a mode in the bar above the message
+   box, a model in the chat's header, and write.
 
 The agent is the LLeMbas CLI's `lembas service`, using the CLI's own configuration
 (`~/.config/lembas`). The app's copy of the CLI lives in its own directory
@@ -92,9 +99,9 @@ device.
 
 - The app's page is its own (`ui/`), and it is the only content with access to the app. No page
   of the server is ever loaded into the window, and the window goes nowhere else.
-- The app's sign-in token stays in the app's Rust half (`account.json` in the app's config
+- The app's sign-in tokens stay in the app's Rust half (`accounts.json` in the app's config
   directory, readable by you only); the page asks for the server's `/api/v2` through it and never
-  holds the token.
+  holds a token.
 - The explorer reads and writes only inside the agent's folders: every path is resolved, links
   included, and checked in Rust before anything is opened or changed. The LLeMbas CLI's own
   files are read there and never written.
@@ -167,7 +174,8 @@ and answers them. The code itself runs in a hidden frame on a scheme of its own
 `tests/ui` runs the real frame and worker against a stand-in for Pyodide; with `PYODIDE_DIR`
 set to a directory holding the pinned release it runs Python itself, under the same policy.
 
-`scripts/check-ui.sh` parses the page's scripts and refuses any that sets HTML from a string;
+`scripts/check-ui.sh` parses the page's scripts, refuses any that sets HTML from a string, and
+refuses a sentence on the page that the generated catalogue does not have in every language;
 `scripts/hygiene.sh` keeps private names out of this public repository. CI runs both, and starts
 the built app under X11 and under Wayland (`scripts/ci-start.sh`).
 
