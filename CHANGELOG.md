@@ -6,6 +6,10 @@ All notable changes to LLeMbas Desktop. The format follows
 
 ## Unreleased
 
+## [1.0.0-beta.19] — 2026-12-03
+
+Carries LLeMbas CLI 2.0.0-beta.21 (its security round).
+
 A round of checking: the words, what the pages promise, and what happens when accounts are
 switched.
 
